@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AIH network.connector plugin: WireGuard.
 
-Reports a WireGuard tunnel only when the interface is actually up. It never
+Reports a WireGuard tunnel only with a recent configured peer handshake. It never
 claims direct P2P or DERP usage: WireGuard does not expose that distinction in
 the local tooling, and a peer endpoint may itself be a relay.
 
@@ -416,15 +416,38 @@ def status_view(state=None):
     if running and transport_mode(config) == "ssh" and name not in _TRANSPORTS:
         message = "SSH 传输中继未运行；请重新执行 enable"
 
+    connectivity = {"mode": "unavailable", "confidence": "observed"}
     if running:
-        connectivity = {
-            "mode": "wireguard-tunnel",
-            "confidence": "observed",
-            "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "evidence": {"source": "ifconfig" if platform.system() == "Darwin" else "ip", "path": "interface", "transport": "wireguard"},
-        }
-    else:
-        connectivity = {"mode": "unavailable", "confidence": "observed"}
+        connectivity = {"mode": "unknown", "confidence": "observed"}
+        relay = _TRANSPORTS.get(name)
+        relay_ok = transport_mode(config) != "ssh" or (relay is not None and relay.running())
+        if not relay_ok:
+            message = "SSH 传输中继未运行；隧道数据面未验证"
+        else:
+            # An interface is not a handshake. Query only public peer IDs and
+            # handshake timestamps, never private keys or full wg dumps.
+            cmd = [wg_path(), "show", name, "latest-handshakes"]
+            code, out, _ = run(cmd, timeout=5)
+            if code != 0:
+                code, out, _ = run(["sudo", "-n", *cmd], timeout=5)
+            peer_key = str(config.get("peerPublicKey") or "").strip()
+            now = int(time.time())
+            for line in out.splitlines() if code == 0 else []:
+                fields = line.split()
+                if len(fields) != 2 or fields[0] != peer_key or not fields[1].isdigit():
+                    continue
+                handshake = int(fields[1])
+                if 0 < handshake <= now and now - handshake <= 180:
+                    connectivity = {
+                        "mode": "wireguard-tunnel", "confidence": "observed",
+                        "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(handshake)),
+                        "peerId": peer_key,
+                        "evidence": {"source": "wg show latest-handshakes", "path": "recent peer handshake",
+                                     "transport": "wireguard-over-ssh" if transport_mode(config) == "ssh" else "wireguard-udp"},
+                    }
+                    break
+            if connectivity["mode"] == "unknown":
+                message = "接口存在，尚无近期对端握手证据"
 
     return {
         "installed": has_tools,
