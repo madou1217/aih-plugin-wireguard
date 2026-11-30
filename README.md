@@ -8,7 +8,7 @@ AIH `network.connector` plugin for **WireGuard**.
 
 ## What it does
 
-- Detects `wg` / `wg-quick` and reports the tools version.
+- Detects `wg` / `wg-quick` and, on macOS, `wireguard-go`; reports tools version.
 - Stores interface config under `$HOME/.ai_home/plugin-state/network.wireguard/`
   (directory 0700, config 0600).
 - Generates a standard `wg-quick` config and runs:
@@ -16,14 +16,15 @@ AIH `network.connector` plugin for **WireGuard**.
   - `sudo -n wg-quick down <config>` on disable.
 - If sudo needs a password, enable fails with an explicit terminal instruction;
   it never pretends the tunnel is up.
-- `install` / `uninstall` use Homebrew (`wireguard-tools`) and return the
+- `install` / `uninstall` use Homebrew (`wireguard-tools`, plus `wireguard-go` on macOS) and return the
   command output for the WebUI log panel.
 
 ## Connectivity reporting
 
 | Mode | Evidence |
 |---|---|
-| `wireguard-tunnel` | the configured interface exists (`ifconfig` / `ip link`) |
+| `wireguard-tunnel` | configured peer has a handshake within 180 seconds; SSH relay must also be live when used |
+| `unknown` | interface exists but usable handshake evidence is missing |
 | `unavailable` | tools/config missing, or the interface is down |
 
 This plugin deliberately **does not** report `direct-p2p` or `derp-relay`:
@@ -39,7 +40,7 @@ connector card.
 Via CLI:
 
 ```sh
-aih plugin install ./wireguard-0.1.0.aih-plugin \
+aih plugin install ./wireguard-0.1.3.aih-plugin \
   --trust-key ./public.pem \
   --expect-fingerprint 3960e945419f8f267c3f47b1
 ```
@@ -99,6 +100,8 @@ must point its WireGuard `Endpoint` at `127.0.0.1:<remoteUdpPort>`.
 - On Linux the generated config is installed to `/etc/wireguard/<iface>.conf`
   before `wg-quick up <iface>`, because the shipped AppArmor profile only
   allows `wg-quick` to read that directory; the copy is removed on disable.
-- macOS may additionally require the WireGuard userspace implementation or the
-  WireGuard app; failures are returned verbatim.
+- macOS installation includes wireguard-go and resolves wg-quick logical names to actual utun interfaces.
+- Linux recognizes apt/dnf/pacman/zypper/apk, but never automatically escalates privileges. Windows is not supported by this plugin.
+- SSH requires a pre-verified known_hosts entry and a loopback remote UDP target.
+- Installation does not enable a tunnel or change routes. Existing configuration is retained.
 - No Electron, WebView, CDP, or traffic interception.

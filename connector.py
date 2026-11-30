@@ -12,6 +12,9 @@ import atexit
 import base64
 import json
 import os
+import re
+import stat
+import tempfile
 import platform
 import shutil
 import socket
@@ -23,7 +26,7 @@ import time
 from pathlib import Path
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.1.2"
+PLUGIN_VERSION = "0.1.3"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -221,8 +224,8 @@ def ssh_transport_command(config):
     if not host or not user or ":" not in peer:
         return None, "SSH 传输需要 sshHost、sshUser 与 sshPeerUdp（例如 127.0.0.1:51820）"
     target_host, target_port = peer.rsplit(":", 1)
-    if not target_port.isdigit():
-        return None, "sshPeerUdp 端口无效"
+    if target_host != "127.0.0.1" or not target_port.isdigit() or not 0 < int(target_port) <= 65535:
+        return None, "sshPeerUdp 必须是 127.0.0.1:有效端口"
     bind_port = port_value(config, "remoteUdpPort", DEFAULT_REMOTE_UDP_PORT)
     script = SSH_RELAY_SCRIPT.format(
         target_host=target_host, target_port=int(target_port), bind_port=bind_port)
@@ -230,7 +233,7 @@ def ssh_transport_command(config):
     prefix = str(config.get("sshRemoteCommand") or "").strip() or "python3"
     remote_command = prefix + " -c \"import base64;exec(base64.b64decode('%s'))\"" % encoded
     args = [
-        "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
         "-o", "ConnectTimeout=10",
         "-p", str(port_value(config, "sshPort", 22)),
@@ -284,23 +287,35 @@ def command_output(out, err, limit=20):
     return lines[-limit:]
 
 
+def executable(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for root in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/usr/sbin"):
+        candidate = os.path.join(root, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
 def wg_path():
-    return shutil.which("wg") or ""
+    return executable("wg")
 
 
 def wg_quick_path():
-    return shutil.which("wg-quick") or ""
+    return executable("wg-quick")
 
 
 def installed():
-    return bool(wg_path() and wg_quick_path())
+    return bool(wg_path() and wg_quick_path() and
+                (platform.system() != "Darwin" or executable("wireguard-go")))
 
 
 def tools_version():
     wg = wg_path()
     if not wg:
         return ""
-    code, out, err = run([wg, "--version"], timeout=10)
+    code, out, err = run([wg, "--version"], timeout=2)
     text = out or err
     if code != 0 or not text:
         return ""
@@ -316,17 +331,44 @@ def interface_name(state):
     return cleaned or DEFAULT_INTERFACE
 
 
+def actual_interface(name):
+    """wg-quick on Darwin maps logical wg0 to a kernel-assigned utunN."""
+    if platform.system() != "Darwin":
+        return name
+    root = Path("/var/run/wireguard")
+    try:
+        mapping = root / (name + ".name")
+        real = mapping.read_text().strip()
+        if not re.fullmatch(r"utun[0-9]+", real):
+            return ""
+        sock = root / (real + ".sock")
+        if not stat.S_ISSOCK(sock.stat().st_mode):
+            return ""
+        if abs(sock.stat().st_mtime - mapping.stat().st_mtime) >= 2:
+            return ""
+        return real
+    except OSError:
+        return ""
+
+
 def interface_up(name):
     if not name:
         return False
     if platform.system() == "Darwin":
-        code, _, _ = run(["ifconfig", name], timeout=10)
+        code, _, _ = run(["ifconfig", name], timeout=2)
         return code == 0
-    code, _, _ = run(["ip", "link", "show", name], timeout=10)
+    code, _, _ = run(["ip", "link", "show", name], timeout=2)
     return code == 0
 
 
+def config_safe(config):
+    return all(not any(ch in str(value) for ch in ("\r", "\n", "\x00"))
+               for value in config.values())
+
+
 def config_complete(config):
+    if not config_safe(config):
+        return False
     for key in BASE_REQUIRED_FIELDS:
         if not str(config.get(key) or "").strip():
             return False
@@ -385,8 +427,13 @@ def write_config(state):
     path = config_file(state)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
-    path.write_text("\n".join(lines) + "\n")
-    os.chmod(path, 0o600)
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, prefix=".wg-", delete=False) as handle:
+        temporary = Path(handle.name)
+        handle.write("\n".join(lines) + "\n")
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 
@@ -395,7 +442,8 @@ def status_view(state=None):
     config = state.get("config") or {}
     name = interface_name(state)
     has_tools = installed()
-    running = has_tools and interface_up(name)
+    real_name = actual_interface(name) if has_tools else ""
+    running = bool(real_name and interface_up(real_name))
     version = tools_version() if has_tools else ""
     if not has_tools:
         label = "未安装"
@@ -426,10 +474,10 @@ def status_view(state=None):
         else:
             # An interface is not a handshake. Query only public peer IDs and
             # handshake timestamps, never private keys or full wg dumps.
-            cmd = [wg_path(), "show", name, "latest-handshakes"]
-            code, out, _ = run(cmd, timeout=5)
+            cmd = [wg_path(), "show", real_name, "latest-handshakes"]
+            code, out, _ = run(cmd, timeout=2)
             if code != 0:
-                code, out, _ = run(["sudo", "-n", *cmd], timeout=5)
+                code, out, _ = run(["sudo", "-n", *cmd], timeout=2)
             peer_key = str(config.get("peerPublicKey") or "").strip()
             now = int(time.time())
             for line in out.splitlines() if code == 0 else []:
@@ -505,7 +553,7 @@ def describe():
                 },
                 "secretFields": ["privateKey", "presharedKey", "proxyUrl"],
             },
-            "connectivityModes": ["wireguard-tunnel", "unavailable"],
+            "connectivityModes": ["wireguard-tunnel", "unknown", "unavailable"],
         },
     }
 
@@ -524,6 +572,8 @@ def configure(state, value):
     elif isinstance(value, str):
         config["privateKey"] = value.strip()
     config = {key: val for key, val in config.items() if str(val).strip()}
+    if not config_safe(config):
+        return {"ok": False, "changed": False, "message": "配置字段禁止换行或 NUL 字符"}
     state["config"] = config
     save_state(state)
     return {"ok": True, "changed": bool(config), "message": "配置已保存" if config else "配置为空", "status": status_view(state)}
@@ -531,27 +581,52 @@ def configure(state, value):
 
 def install(state):
     if installed():
-        return {"ok": True, "changed": False, "message": "wireguard-tools 已安装", "status": status_view(state)}
-    brew = shutil.which("brew")
-    if not brew:
-        if on_linux():
-            return {"ok": False, "changed": False, "message": "Linux 请用发行版包管理器安装 wireguard-tools 后重试"}
-        return {"ok": False, "changed": False, "message": "未找到 Homebrew；请手动安装 wireguard-tools 后重试"}
-    code, out, err = run([brew, "install", "wireguard-tools"], timeout=600, env=proxy_env(state))
+        return {"ok": True, "changed": False, "message": "WireGuard 依赖已安装", "status": status_view(state)}
+    system = platform.system()
+    env = proxy_env(state)
+    if system == "Darwin":
+        brew = executable("brew")
+        if not brew:
+            return {"ok": False, "changed": False, "message": "未找到 Homebrew；请先安装 Homebrew"}
+        command = [brew, "install", "wireguard-tools", "wireguard-go"]
+        # Avoid unnecessary package-manager updates and interactive prompts.
+        env.update({"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "NONINTERACTIVE": "1"})
+    elif system == "Linux":
+        if executable("apt-get"):
+            command = [executable("apt-get"), "install", "-y", "wireguard-tools"]
+            env["DEBIAN_FRONTEND"] = "noninteractive"
+        elif executable("dnf"):
+            command = [executable("dnf"), "install", "-y", "wireguard-tools"]
+        elif executable("pacman"):
+            command = [executable("pacman"), "-S", "--needed", "--noconfirm", "wireguard-tools"]
+        elif executable("zypper"):
+            command = [executable("zypper"), "--non-interactive", "install", "wireguard-tools"]
+        elif executable("apk"):
+            command = [executable("apk"), "add", "wireguard-tools"]
+        else:
+            return {"ok": False, "changed": False, "message": "未识别 Linux 包管理器；请安装 wireguard-tools"}
+        if os.geteuid() != 0:
+            # Never escalate automatically: the local administrator provisions packages.
+            return {"ok": False, "changed": False, "message": "Linux 系统包安装需要管理员授权；请由管理员执行发行版包管理器安装 wireguard-tools 后重试"}
+    else:
+        return {"ok": False, "changed": False, "message": "当前平台不支持此 wg-quick 插件安装；Windows 需独立适配"}
+    # Keep the operation inside the host's 10-minute request budget.
+    code, out, err = run(command, timeout=540, env=env)
     output = command_output(out, err)
-    if code != 0:
-        log(err or out)
-        reason = output[-1] if output else "Homebrew 安装失败"
-        return {"ok": False, "changed": False, "message": "Homebrew 安装失败：" + reason[:200], "output": output}
-    return {"ok": True, "changed": True, "message": "wireguard-tools 安装完成", "output": output, "status": status_view(state)}
+    ready = installed()
+    if code != 0 or not ready:
+        return {"ok": False, "changed": False, "message": "WireGuard 依赖安装失败或未通过可执行文件检查；请检查包管理器输出", "output": output, "status": status_view(state)}
+    return {"ok": True, "changed": True, "message": "WireGuard 依赖安装并检查完成", "output": output, "status": status_view(state)}
 
 
 def uninstall(state):
     if not installed():
         return {"ok": True, "changed": False, "message": "wireguard-tools 未安装", "status": status_view(state)}
-    brew = shutil.which("brew")
+    if state.get("enabled") or interface_up(actual_interface(interface_name(state))):
+        return {"ok": False, "changed": False, "message": "请先确认隧道已停用，再卸载依赖"}
+    brew = executable("brew")
     if not brew:
-        return {"ok": False, "changed": False, "message": "未找到 Homebrew；请手动卸载 wireguard-tools"}
+        return {"ok": False, "changed": False, "message": "请使用系统包管理器卸载 WireGuard 依赖"}
     code, out, err = run([brew, "uninstall", "wireguard-tools"], timeout=300, env=proxy_env(state))
     output = command_output(out, err)
     if code != 0:
@@ -605,7 +680,8 @@ def disable(state):
         return {"ok": False, "changed": False, "message": "wireguard-tools 尚未安装", "status": status_view(state)}
     path = config_file(state)
     before = status_view(state).get("running")
-    if not before:
+    # A missing/inaccessible Darwin mapping is not proof of teardown.
+    if not before and not state.get("enabled"):
         stop_ssh_transport(interface_name(state))
         state["enabled"] = False
         save_state(state)
