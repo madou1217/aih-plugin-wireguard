@@ -3,7 +3,7 @@
 AIH `network.connector` plugin for **WireGuard**.
 
 - Connector id: `wireguard`
-- Operations: `install`, `uninstall`, `configure`, `enable`, `disable`, `probe`
+- Operations: `install`, `uninstall`, `configure`, `enable`, `restart`, `disable`, `probe`, `verify-handshake`
 - Version is reported, never enforced. `engines.aih` is wide (`>=0.0.0`).
 
 ## What it does
@@ -28,6 +28,14 @@ AIH `network.connector` plugin for **WireGuard**.
 This plugin deliberately **does not** report `direct-p2p` or `derp-relay`:
 WireGuard local tooling does not distinguish a direct peer from a relayed
 endpoint, so claiming P2P would be unsupported.
+
+Windows and macOS require administrator access to read peer telemetry. Use
+`verify-handshake` to request the system authorization dialog. Public records
+expire after 180 seconds; an expired record reports missing evidence even when
+the tunnel still carries data. Status polling never opens an authorization
+dialog. A failed or timed-out authorization reports a diagnostic error and
+must not be reported as a failed peer handshake or reuse a previous operation's
+output.
 
 ## Install
 

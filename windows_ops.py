@@ -123,6 +123,10 @@ def interface_up(name):
 DIAGNOSTIC_FIELDS = ("public-key", "peers", "listen-port", "endpoints", "latest-handshakes", "transfer", "allowed-ips")
 
 
+class DiagnosticsError(RuntimeError):
+    """An authorization/read failure is different from a missing handshake."""
+
+
 def diagnostics_script(name, directory):
     receipt = directory / "diagnostics.json"
     script = "$fields=@{}; "
@@ -140,24 +144,34 @@ def diagnostics_script(name, directory):
 
 def diagnostics(name, directory, authorize=False):
     if authorize:
-        ok, _ = elevated(diagnostics_script(name, directory), directory)
+        try:
+            ok, _ = elevated(diagnostics_script(name, directory), directory, timeout=180)
+        except subprocess.TimeoutExpired:
+            raise DiagnosticsError("Windows 管理员授权等待超时，尚未读取握手信息；请处理 UAC 后重新验证") from None
+        except OSError:
+            raise DiagnosticsError("Windows 握手诊断无法启动；请检查 WireGuard 工具和插件状态目录权限") from None
         if not ok:
-            return {}
+            raise DiagnosticsError("Windows 管理员授权未完成或公开握手信息读取失败；请检查 UAC 与 WireGuard 服务后重新验证")
     try:
         data = json.loads((directory / "diagnostics.json").read_text(encoding="utf-8-sig"))
         if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:
             return {key: value for key, value in data.get("fields", {}).items() if key in DIAGNOSTIC_FIELDS}
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if authorize:
+        raise DiagnosticsError("Windows 握手信息未写入有效记录；请重新验证")
     return {}
 
 
 def latest_handshakes(name, directory, authorize=False):
     if authorize:
         return diagnostics(name, directory, True).get("latest-handshakes", "")
-    result = subprocess.run([executable("wg.exe"), "show", name, "latest-handshakes"],
-                            capture_output=True, text=True, timeout=5,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        result = subprocess.run([executable("wg.exe"), "show", name, "latest-handshakes"],
+                                capture_output=True, text=True, timeout=5,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return diagnostics(name, directory).get("latest-handshakes", "")
     if not result.returncode:
         return result.stdout
     return diagnostics(name, directory).get("latest-handshakes", "")

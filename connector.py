@@ -31,7 +31,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.11"
+PLUGIN_VERSION = "0.2.14"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -513,7 +513,7 @@ def status_view(state=None):
                     }
                     break
             if connectivity["mode"] == "unknown":
-                message = "接口存在，尚无近期对端握手证据"
+                message = "接口存在，尚无近期对端握手证据；请点击“授权验证对端握手”刷新（记录有效期 180 秒）"
 
     return {
         "installed": has_tools,
@@ -789,17 +789,20 @@ def operate(action, value):
     if action == "disable":
         return disable(state)
     if action in ("probe", "verify-handshake"):
-        if platform.system() == "Windows" and installed() and interface_up(interface_name(state)):
-            windows_ops.latest_handshakes(interface_name(state), STATE_DIR, authorize=(action == "verify-handshake"))
-        elif platform.system() == "Darwin" and installed():
+        diagnostics_error = ""
+        if platform.system() in ("Windows", "Darwin") and installed():
+            ops = windows_ops if platform.system() == "Windows" else darwin_ops
             real_name = actual_interface(interface_name(state))
             if real_name and interface_up(real_name):
-                darwin_ops.latest_handshakes(real_name, STATE_DIR, authorize=(action == "verify-handshake"))
+                try:
+                    ops.latest_handshakes(real_name, STATE_DIR, authorize=(action == "verify-handshake"))
+                except ops.DiagnosticsError as exc:
+                    diagnostics_error = str(exc)
         status = status_view(state)
         verified = status.get("connectivity", {}).get("mode") == "wireguard-tunnel"
-        return {"ok": action != "verify-handshake" or verified, "changed": False,
-                "message": "对端握手已验证" if verified else ("尚无近期握手；请检查对端地址、密钥与 UDP 可达性" if action == "verify-handshake" else "接口状态已读取；对端连通性仍需验证"),
-                "output": diagnostics_output(state), "status": status}
+        return {"ok": not diagnostics_error and (action != "verify-handshake" or verified), "changed": False,
+                "message": diagnostics_error or ("对端握手已验证" if verified else ("尚无近期握手；请检查对端地址、密钥与 UDP 可达性" if action == "verify-handshake" else "接口状态已读取；对端连通性仍需验证")),
+                "output": [] if diagnostics_error else diagnostics_output(state), "status": status}
     return {"ok": False, "changed": False, "message": f"未声明的操作：{action}"}
 
 

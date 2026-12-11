@@ -105,17 +105,25 @@ def tunnel(action, quick, path, directory):
 DIAGNOSTIC_FIELDS = ("public-key", "peers", "listen-port", "endpoints", "latest-handshakes", "transfer", "allowed-ips")
 
 
+class DiagnosticsError(RuntimeError):
+    """An authorization/read failure is different from a missing handshake."""
+
+
 def diagnostics(name, directory, authorize=False):
     receipt = directory / "diagnostics.json"
     if authorize:
         command = "; ".join(
             "printf '%s\\n' " + shlex.quote("AIH_FIELD:" + field) + "; " +
-            shlex.join(["/opt/homebrew/bin/wg", "show", name, field])
+            shlex.join(["/opt/homebrew/bin/wg", "show", name, field]) + " || exit $?"
             for field in DIAGNOSTIC_FIELDS
         )
-        code, output, _ = authorized(command, directory)
+        code, output, error = authorized(command, directory)
         if code:
-            return {}
+            if code == -128:
+                raise DiagnosticsError("macOS 管理员授权已取消，尚未读取握手信息")
+            if "超时" in error:
+                raise DiagnosticsError("macOS 管理员授权等待超时，尚未读取握手信息；请处理系统授权后重新验证")
+            raise DiagnosticsError("macOS 管理员授权未完成或公开握手信息读取失败；请检查系统授权与 WireGuard 接口后重新验证")
         fields = {}
         key = ""
         for line in output.splitlines():
@@ -124,8 +132,13 @@ def diagnostics(name, directory, authorize=False):
                 fields[key] = ""
             elif key in DIAGNOSTIC_FIELDS:
                 fields[key] += line + "\n"
-        receipt.write_text(json.dumps({"at": time.time(), "interface": name, "fields": fields}))
-        os.chmod(receipt, 0o600)
+        if set(fields) != set(DIAGNOSTIC_FIELDS):
+            raise DiagnosticsError("macOS 握手诊断返回不完整，未更新记录；请重新验证")
+        try:
+            receipt.write_text(json.dumps({"at": time.time(), "interface": name, "fields": fields}))
+            os.chmod(receipt, 0o600)
+        except OSError:
+            raise DiagnosticsError("macOS 无法保存公开握手信息；请检查插件状态目录权限") from None
     try:
         data = json.loads(receipt.read_text())
         if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:
