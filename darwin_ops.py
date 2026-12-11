@@ -59,26 +59,81 @@ def authorized(command, directory, timeout=180):
 
 
 def tunnel(action, quick, path, directory):
-    command = "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin "
-    command += shlex.join([quick, action, str(path)])
+    # wg-quick launched from a transient authorization job loses its userspace
+    # interface when that job exits. A named system job owns the tunnel instead.
+    label = "cn.aih.wireguard." + str(os.getuid()) + "." + path.stem
+    system_plist = Path("/Library/LaunchDaemons") / (label + ".plist")
+    root_dir = Path("/Library/Application Support/AIH/WireGuard") / str(os.getuid())
+    root_config = root_dir / path.name
+    mapping = Path("/var/run/wireguard") / (path.stem + ".name")
+    environment = "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin "
     if action == "up":
-        mapping = "/var/run/wireguard/" + path.stem + ".name"
-        command += " && /bin/chmod 644 " + shlex.quote(mapping)
+        descriptor, name = tempfile.mkstemp(prefix="wg-service-", suffix=".plist", dir=directory)
+        os.close(descriptor)
+        staged = Path(name)
+        staged.write_bytes(plistlib.dumps({
+            "Label": label,
+            "ProgramArguments": [quick, "up", str(root_config)],
+            "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+            "RunAtLoad": True,
+            "AbandonProcessGroup": False,
+            "StandardOutPath": str(root_dir / "service.log"),
+            "StandardErrorPath": str(root_dir / "service.log"),
+        }))
+        # Root copies are immutable to a user process and contain no shell hooks.
+        command = "/bin/launchctl bootout system/" + shlex.quote(label) + " >/dev/null 2>&1 || true; "
+        command += "if [ -f " + shlex.quote(str(mapping)) + " ]; then " + environment
+        command += shlex.join([quick, "down", str(root_config if root_config.exists() else path)]) + " >/dev/null 2>&1 || true; fi; "
+        command += "/usr/bin/install -d -m 700 -o root -g wheel " + shlex.quote(str(root_dir)) + " && "
+        command += shlex.join(["/usr/bin/install", "-m", "600", "-o", "root", "-g", "wheel", str(path), str(root_config)]) + " && "
+        command += shlex.join(["/usr/bin/install", "-m", "644", "-o", "root", "-g", "wheel", str(staged), str(system_plist)]) + " && "
+        command += shlex.join(["/bin/launchctl", "bootstrap", "system", str(system_plist)])
+        command += "; code=$?; [ \"$code\" -eq 0 ] || exit \"$code\"; "
+        command += "count=0; while [ ! -f " + shlex.quote(str(mapping)) + " ] && [ \"$count\" -lt 50 ]; do /bin/sleep 0.2; count=$((count + 1)); done; "
+        command += "/bin/chmod 644 " + shlex.quote(str(mapping))
+        try:
+            return authorized(command, directory)
+        finally:
+            staged.unlink(missing_ok=True)
+    command = "/bin/launchctl bootout system/" + shlex.quote(label) + " >/dev/null 2>&1 || true; "
+    command += "if [ -f " + shlex.quote(str(mapping)) + " ]; then " + environment
+    command += shlex.join([quick, "down", str(root_config)]) + " || exit $?; fi; "
+    command += shlex.join(["/bin/rm", "-f", str(system_plist), str(root_config)])
     return authorized(command, directory)
 
 
-def latest_handshakes(name, directory, authorize=False):
-    receipt = directory / "handshakes.json"
+DIAGNOSTIC_FIELDS = ("public-key", "peers", "listen-port", "endpoints", "latest-handshakes", "transfer", "allowed-ips")
+
+
+def diagnostics(name, directory, authorize=False):
+    receipt = directory / "diagnostics.json"
     if authorize:
-        code, output, _ = authorized(shlex.join(["/opt/homebrew/bin/wg", "show", name, "latest-handshakes"]), directory)
+        command = "; ".join(
+            "printf '%s\\n' " + shlex.quote("AIH_FIELD:" + field) + "; " +
+            shlex.join(["/opt/homebrew/bin/wg", "show", name, field])
+            for field in DIAGNOSTIC_FIELDS
+        )
+        code, output, _ = authorized(command, directory)
         if code:
-            return ""
-        receipt.write_text(json.dumps({"at": time.time(), "interface": name, "value": output}))
+            return {}
+        fields = {}
+        key = ""
+        for line in output.splitlines():
+            if line.startswith("AIH_FIELD:"):
+                key = line[len("AIH_FIELD:"):]
+                fields[key] = ""
+            elif key in DIAGNOSTIC_FIELDS:
+                fields[key] += line + "\n"
+        receipt.write_text(json.dumps({"at": time.time(), "interface": name, "fields": fields}))
         os.chmod(receipt, 0o600)
     try:
         data = json.loads(receipt.read_text())
         if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:
-            return data["value"]
+            return {key: value for key, value in data.get("fields", {}).items() if key in DIAGNOSTIC_FIELDS}
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return ""
+    return {}
+
+
+def latest_handshakes(name, directory, authorize=False):
+    return diagnostics(name, directory, authorize).get("latest-handshakes", "")

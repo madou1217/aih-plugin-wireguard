@@ -31,7 +31,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.5"
+PLUGIN_VERSION = "0.2.11"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -505,7 +505,7 @@ def status_view(state=None):
                 handshake = int(fields[1])
                 if 0 < handshake <= now and now - handshake <= 180:
                     connectivity = {
-                        "mode": "wireguard-tunnel", "confidence": "observed",
+                        "mode": "wireguard-tunnel", "confidence": "verified",
                         "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(handshake)),
                         "peerId": peer_key,
                         "evidence": {"source": "wg show latest-handshakes", "path": "recent peer handshake",
@@ -541,8 +541,10 @@ def describe():
                 {"id": "uninstall", "label": "卸载 WireGuard", "confirmation": "required"},
                 {"id": "configure", "label": "配置接口与对端", "confirmation": "required"},
                 {"id": "enable", "label": "启用 WireGuard", "confirmation": "required"},
+                {"id": "restart", "label": "应用配置并重启 WireGuard", "confirmation": "required"},
                 {"id": "disable", "label": "停用 WireGuard", "confirmation": "required"},
                 {"id": "probe", "label": "探测接口状态", "confirmation": "none"},
+                {"id": "verify-handshake", "label": "授权验证对端握手", "confirmation": "required"},
             ],
             "config": {
                 "schema": {
@@ -595,7 +597,7 @@ def configure(state, value):
         return {"ok": False, "changed": False, "message": "配置字段禁止换行或 NUL 字符"}
     state["config"] = config
     save_state(state)
-    return {"ok": True, "changed": bool(config), "message": "配置已保存" if config else "配置为空", "status": status_view(state)}
+    return {"ok": True, "changed": bool(config), "message": "配置已保存；点击应用配置并重启后生效" if config else "配置为空", "status": status_view(state)}
 
 
 def install(state):
@@ -696,16 +698,20 @@ def enable(state):
             code, out, err = run(["sudo", "-n", wg_quick_path(), "up", interface_name(state)], timeout=90)
         target = system_config_path(state)
     else:
-        code, out, err = run(["sudo", "-n", wg_quick_path(), "up", str(path)], timeout=90)
-        if code != 0 and "password is required" in err.lower():
-            code, out, err = darwin_ops.tunnel("up", wg_quick_path(), path, STATE_DIR)
+        # The plugin system job must own wireguard-go for its entire lifetime.
+        # Even a cached sudo ticket must not fall back to a transient SSH job.
+        code, out, err = darwin_ops.tunnel("up", wg_quick_path(), path, STATE_DIR)
         target = str(path)
     output = command_output(out, err)
     if code != 0:
         log(err or out)
         stop_ssh_transport(interface_name(state))
         return {"ok": False, "changed": False, "message": sudo_message(output, "up", target), "output": output, "status": status_view(state)}
+    deadline = time.monotonic() + (12 if platform.system() == "Darwin" else 0)
     running = interface_up(actual_interface(interface_name(state)))
+    while not running and time.monotonic() < deadline:
+        time.sleep(0.2)
+        running = interface_up(actual_interface(interface_name(state)))
     if not running:
         stop_ssh_transport(interface_name(state))
         state["enabled"] = False
@@ -756,6 +762,20 @@ def disable(state):
     return {"ok": True, "changed": True, "message": "WireGuard 已停用", "output": output, "status": status_view(state)}
 
 
+def diagnostics_output(state):
+    name = actual_interface(interface_name(state))
+    if platform.system() == "Windows":
+        fields = windows_ops.diagnostics(name, STATE_DIR)
+    elif platform.system() == "Darwin":
+        fields = darwin_ops.diagnostics(name, STATE_DIR)
+    else:
+        return []
+    labels = {"listen-port": "本机 UDP 监听端口", "endpoints": "实际对端地址",
+              "latest-handshakes": "对端最近握手时间戳", "transfer": "对端接收字节 / 发送字节",
+              "allowed-ips": "对端路由"}
+    return [labels[key] + ": " + str(fields[key]).strip() for key in labels if fields.get(key)]
+
+
 def operate(action, value):
     state = load_state()
     if action == "install":
@@ -764,18 +784,22 @@ def operate(action, value):
         return uninstall(state)
     if action == "configure":
         return configure(state, value)
-    if action == "enable":
+    if action in ("enable", "restart"):
         return enable(state)
     if action == "disable":
         return disable(state)
-    if action == "probe":
+    if action in ("probe", "verify-handshake"):
         if platform.system() == "Windows" and installed() and interface_up(interface_name(state)):
-            windows_ops.latest_handshakes(interface_name(state), STATE_DIR, authorize=True)
+            windows_ops.latest_handshakes(interface_name(state), STATE_DIR, authorize=(action == "verify-handshake"))
         elif platform.system() == "Darwin" and installed():
             real_name = actual_interface(interface_name(state))
             if real_name and interface_up(real_name):
-                darwin_ops.latest_handshakes(real_name, STATE_DIR, authorize=True)
-        return {"ok": True, "changed": False, "message": "探测完成", "status": status_view(state)}
+                darwin_ops.latest_handshakes(real_name, STATE_DIR, authorize=(action == "verify-handshake"))
+        status = status_view(state)
+        verified = status.get("connectivity", {}).get("mode") == "wireguard-tunnel"
+        return {"ok": action != "verify-handshake" or verified, "changed": False,
+                "message": "对端握手已验证" if verified else ("尚无近期握手；请检查对端地址、密钥与 UDP 可达性" if action == "verify-handshake" else "接口状态已读取；对端连通性仍需验证"),
+                "output": diagnostics_output(state), "status": status}
     return {"ok": False, "changed": False, "message": f"未声明的操作：{action}"}
 
 
@@ -788,37 +812,67 @@ def handle_invoke(value):
     if kind == "status":
         return {"schemaVersion": 1, "kind": "status", "status": status_view()}
     if kind == "operate":
-        return operate(str(value.get("action") or ""), value.get("input"))
+        if not _OPERATION_LOCK.acquire(blocking=False):
+            return {"ok": False, "changed": False, "message": "WireGuard 操作正在进行；请等待系统授权完成"}
+        try:
+            return operate(str(value.get("action") or ""), value.get("input"))
+        finally:
+            _OPERATION_LOCK.release()
     return describe()
+
+
+# Lifecycle authorization can wait for a human. Keep read-only RPCs available
+# while one mutation is running, and bound concurrent requests explicitly.
+_OPERATION_LOCK = threading.Lock()
+_OUTPUT_LOCK = threading.Lock()
+_RPC_SLOTS = threading.BoundedSemaphore(12)
+
+
+def reply(request_id, result):
+    with _OUTPUT_LOCK:
+        print(json.dumps({"id": request_id, "result": result}, ensure_ascii=False), flush=True)
+
+
+def invoke(request_id, value):
+    try:
+        result = handle_invoke(value)
+    except Exception as exc:
+        log("RPC operation failed: " + type(exc).__name__)
+        result = {"ok": False, "changed": False, "message": "WireGuard 操作失败；请检查插件日志"}
+    try:
+        reply(request_id, result)
+    finally:
+        _RPC_SLOTS.release()
 
 
 def main():
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
         try:
             request = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(request, dict):
             continue
         request_id = request.get("id")
         method = request.get("method")
         params = request.get("params") or {}
         if method == "invoke":
-            result = handle_invoke(params.get("value"))
-        elif method == "prepare":
+            if not _RPC_SLOTS.acquire(blocking=False):
+                reply(request_id, {"ok": False, "message": "WireGuard 请求繁忙；请稍后重试"})
+                continue
+            threading.Thread(target=invoke, args=(request_id, params.get("value")), daemon=True).start()
+            continue
+        if method == "prepare":
             result = {"state": "prepared"}
         elif method == "activate":
             result = {"state": "active"}
-        elif method == "dispose":
+        elif method in ("dispose", "shutdown"):
             result = {"state": "disposed"}
         elif method == "ping":
             result = {"ok": True}
-        elif method == "shutdown":
-            result = {"state": "disposed"}
         else:
             result = {"ok": False, "message": f"unknown method: {method}"}
-        print(json.dumps({"id": request_id, "result": result}, ensure_ascii=False), flush=True)
+        reply(request_id, result)
         if method in ("dispose", "shutdown"):
             return
 

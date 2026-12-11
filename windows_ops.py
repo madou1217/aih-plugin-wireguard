@@ -16,6 +16,9 @@ def powershell(script, timeout=120):
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        cwd=str(Path.home()),
+        env={**os.environ, "SystemDrive": os.environ.get("SystemDrive") or Path(os.environ.get("SystemRoot", r"C:\Windows")).drive,
+             "ProgramData": os.environ.get("ProgramData") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")).anchor) + "ProgramData"},
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     return result.returncode, result.stdout.strip(), result.stderr.strip()
@@ -117,28 +120,47 @@ def interface_up(name):
     return not code and out == "Running"
 
 
+DIAGNOSTIC_FIELDS = ("public-key", "peers", "listen-port", "endpoints", "latest-handshakes", "transfer", "allowed-ips")
+
+
+def diagnostics_script(name, directory):
+    receipt = directory / "diagnostics.json"
+    script = "$fields=@{}; "
+    for field in DIAGNOSTIC_FIELDS:
+        script += (
+            "$value=& " + quote(executable("wg.exe")) + " show " + quote(name) + " " + field + "; "
+            "if($LASTEXITCODE -ne 0){throw 'WireGuard public telemetry query failed'}; "
+            "$fields[" + quote(field) + "]=($value -join \"\x60n\"); "
+        )
+    return script + (
+        "@{at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();interface=" + quote(name) + ";fields=$fields} | "
+        "ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(receipt)
+    )
+
+
+def diagnostics(name, directory, authorize=False):
+    if authorize:
+        ok, _ = elevated(diagnostics_script(name, directory), directory)
+        if not ok:
+            return {}
+    try:
+        data = json.loads((directory / "diagnostics.json").read_text(encoding="utf-8-sig"))
+        if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:
+            return {key: value for key, value in data.get("fields", {}).items() if key in DIAGNOSTIC_FIELDS}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}
+
+
 def latest_handshakes(name, directory, authorize=False):
+    if authorize:
+        return diagnostics(name, directory, True).get("latest-handshakes", "")
     result = subprocess.run([executable("wg.exe"), "show", name, "latest-handshakes"],
                             capture_output=True, text=True, timeout=5,
                             creationflags=subprocess.CREATE_NO_WINDOW)
     if not result.returncode:
         return result.stdout
-    receipt = directory / "handshakes.json"
-    if authorize:
-        ok, _ = elevated(
-            "$value=& " + quote(executable("wg.exe")) + " show " + quote(name) +
-            " latest-handshakes; if($LASTEXITCODE -ne 0){throw 'WireGuard handshake query failed'}; "
-            "@{at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();value=($value -join \"`n\")} | "
-            "ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(receipt), directory)
-        if not ok:
-            return ""
-    try:
-        data = json.loads(receipt.read_text(encoding="utf-8-sig"))
-        if 0 <= time.time() - data["at"] <= 180:
-            return data["value"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return ""
+    return diagnostics(name, directory).get("latest-handshakes", "")
 
 
 def listen_port_error(path):
@@ -188,13 +210,17 @@ def tunnel(action, name, path, directory):
         except ValueError:
             peer = ""
         if peer and port.isdigit():
+            # WireGuard authenticates the configured public key and supports endpoint
+            # roaming. IPv6 privacy addresses can differ from Endpoint; pinning
+            # the inbound source to that address silently drops valid handshakes.
+            # Limit the rule to this tunnel's UDP listen port, never other ports.
             rule = quote("AIH-WireGuard-" + name)
             script += (
                 "; $rule=Get-NetFirewallRule -Name " + rule + " -ErrorAction SilentlyContinue; "
                 "if($rule){$rule | Remove-NetFirewallRule}; "
                 "New-NetFirewallRule -Name " + rule + " -DisplayName " + rule +
                 " -Direction Inbound -Action Allow -Protocol UDP -LocalPort " + port +
-                " -RemoteAddress " + quote(peer) + " -Profile Any | Out-Null"
+                " -Profile Any | Out-Null"
             )
             family = "IPv6" if ":" in peer else "IPv4"
             default = "::/0" if family == "IPv6" else "0.0.0.0/0"
@@ -227,6 +253,8 @@ def tunnel(action, name, path, directory):
             " | ConvertFrom-Json; Get-NetRoute -DestinationPrefix $owned.DestinationPrefix -InterfaceIndex $owned.InterfaceIndex "
             "-NextHop $owned.NextHop -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; Remove-Item -LiteralPath " + route_path + "}"
         )
+    if action == "enable":
+        script += "; " + diagnostics_script(name, directory)
     ok, message = elevated(script, directory)
     running = interface_up(name)
     if ok and ((action == "enable" and not running) or (action == "disable" and running)):
