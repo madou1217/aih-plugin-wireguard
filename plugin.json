@@ -2,20 +2,22 @@
   "manifestVersion": 1,
   "protocolVersion": 1,
   "pluginId": "network.wireguard",
-  "version": "0.1.3",
+  "version": "0.2.5",
   "engines": {
     "aih": ">=0.0.0"
   },
   "runtime": "process",
-  "entry": "connector.py",
+  "entry": "launcher.js",
   "exec": {
     "argv": [
-      "python3",
-      "connector.py"
+      "node",
+      "launcher.js"
     ]
   },
   "permissions": {
-    "network": [],
+    "network": [
+      "https://download.wireguard.com"
+    ],
     "filesystem": {
       "read": [
         "state"
@@ -25,7 +27,8 @@
       ]
     },
     "secrets": [],
-    "environment": []
+    "environment": [],
+    "installers": true
   },
   "contributes": [
     {

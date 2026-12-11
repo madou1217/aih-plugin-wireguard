@@ -11,11 +11,9 @@ AIH `network.connector` plugin for **WireGuard**.
 - Detects `wg` / `wg-quick` and, on macOS, `wireguard-go`; reports tools version.
 - Stores interface config under `$HOME/.ai_home/plugin-state/network.wireguard/`
   (directory 0700, config 0600).
-- Generates a standard `wg-quick` config and runs:
-  - `sudo -n wg-quick up <config>` on enable;
-  - `sudo -n wg-quick down <config>` on disable.
-- If sudo needs a password, enable fails with an explicit terminal instruction;
-  it never pretends the tunnel is up.
+- Generates a standard tunnel configuration. Windows uses its official tunnel service and UAC; macOS uses wg-quick with the standard administrator authorization dialog; Linux uses provisioned sudo access.
+- Checks the actual service/interface after startup. A successful command alone never proves a running tunnel.
+- The launcher disables Python bytecode writes so signed extracted files stay immutable across restart.
 - `install` / `uninstall` use Homebrew (`wireguard-tools`, plus `wireguard-go` on macOS) and return the
   command output for the WebUI log panel.
 
@@ -40,7 +38,7 @@ connector card.
 Via CLI:
 
 ```sh
-aih plugin install ./wireguard-0.1.3.aih-plugin \
+aih plugin install ./wireguard-0.2.5.aih-plugin \
   --trust-key ./public.pem \
   --expect-fingerprint 3960e945419f8f267c3f47b1
 ```
@@ -95,13 +93,14 @@ must point its WireGuard `Endpoint` at `127.0.0.1:<remoteUdpPort>`.
 
 ## Boundaries
 
-- Enabling/disabling requires `sudo -n`; interactive password prompts are not
-  supported from the plugin process.
+- On macOS, enabling/disabling opens the standard administrator authorization dialog when sudo is unavailable. On Linux, the administrator provisions sudo access.
+- On Windows the plugin verifies the official WireGuard LLC installer, requests UAC, and checks the tunnel service after startup. A successful installer exit alone never proves a running tunnel.
+- Windows listen ports are probed before startup; ports reserved by the OS must be changed in connector configuration. Existing stopped services are restarted safely.
 - On Linux the generated config is installed to `/etc/wireguard/<iface>.conf`
   before `wg-quick up <iface>`, because the shipped AppArmor profile only
   allows `wg-quick` to read that directory; the copy is removed on disable.
 - macOS installation includes wireguard-go and resolves wg-quick logical names to actual utun interfaces.
-- Linux recognizes apt/dnf/pacman/zypper/apk, but never automatically escalates privileges. Windows is not supported by this plugin.
+- Linux recognizes apt/dnf/pacman/zypper/apk, but never automatically escalates privileges. Windows uses its official client and UAC.
 - SSH requires a pre-verified known_hosts entry and a loopback remote UDP target.
 - Installation does not enable a tunnel or change routes. Existing configuration is retained.
 - No Electron, WebView, CDP, or traffic interception.

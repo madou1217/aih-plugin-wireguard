@@ -25,8 +25,13 @@ import threading
 import time
 from pathlib import Path
 
+if platform.system() == "Windows":
+    import windows_ops
+elif platform.system() == "Darwin":
+    import darwin_ops
+
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.1.3"
+PLUGIN_VERSION = "0.2.5"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -299,7 +304,7 @@ def executable(name):
 
 
 def wg_path():
-    return executable("wg")
+    return windows_ops.executable("wg.exe") if platform.system() == "Windows" else executable("wg")
 
 
 def wg_quick_path():
@@ -307,6 +312,8 @@ def wg_quick_path():
 
 
 def installed():
+    if platform.system() == "Windows":
+        return windows_ops.installed()
     return bool(wg_path() and wg_quick_path() and
                 (platform.system() != "Darwin" or executable("wireguard-go")))
 
@@ -354,6 +361,8 @@ def actual_interface(name):
 def interface_up(name):
     if not name:
         return False
+    if platform.system() == "Windows":
+        return windows_ops.interface_up(name)
     if platform.system() == "Darwin":
         code, _, _ = run(["ifconfig", name], timeout=2)
         return code == 0
@@ -427,6 +436,8 @@ def write_config(state):
     path = config_file(state)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
+    if platform.system() == "Windows":
+        windows_ops.secure_directory(STATE_DIR)
     with tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, prefix=".wg-", delete=False) as handle:
         temporary = Path(handle.name)
         handle.write("\n".join(lines) + "\n")
@@ -456,7 +467,7 @@ def status_view(state=None):
 
     message = ""
     if not has_tools:
-        message = "未找到 wg/wg-quick，可执行 install 通过 Homebrew 安装"
+        message = "请通过插件安装 WireGuard 官方客户端" if platform.system() == "Windows" else "未找到 wg/wg-quick，可执行 install 安装"
     elif not config_complete(config):
         message = "请先配置接口、私钥、对端公钥、Endpoint 与 AllowedIPs"
     elif not running:
@@ -475,9 +486,16 @@ def status_view(state=None):
             # An interface is not a handshake. Query only public peer IDs and
             # handshake timestamps, never private keys or full wg dumps.
             cmd = [wg_path(), "show", real_name, "latest-handshakes"]
-            code, out, _ = run(cmd, timeout=2)
-            if code != 0:
-                code, out, _ = run(["sudo", "-n", *cmd], timeout=2)
+            if platform.system() == "Windows":
+                out = windows_ops.latest_handshakes(real_name, STATE_DIR)
+                code = 0
+            elif platform.system() == "Darwin":
+                out = darwin_ops.latest_handshakes(real_name, STATE_DIR)
+                code = 0
+            else:
+                code, out, _ = run(cmd, timeout=2)
+                if code != 0:
+                    code, out, _ = run(["sudo", "-n", *cmd], timeout=2)
             peer_key = str(config.get("peerPublicKey") or "").strip()
             now = int(time.time())
             for line in out.splitlines() if code == 0 else []:
@@ -499,6 +517,7 @@ def status_view(state=None):
 
     return {
         "installed": has_tools,
+        "interface": {"name": real_name, "address": str(config.get("address") or "").split(",")[0].strip()} if running else None,
         "enabled": bool(state.get("enabled")) or running,
         "running": running,
         "state": label,
@@ -518,8 +537,8 @@ def describe():
             "description": "本机 WireGuard 接口；只报告隧道是否启用，不推断直连 P2P 或中继",
             "transport": "wireguard",
             "operations": [
-                {"id": "install", "label": "安装 wireguard-tools", "confirmation": "required"},
-                {"id": "uninstall", "label": "卸载 wireguard-tools", "confirmation": "required"},
+                {"id": "install", "label": "安装 WireGuard", "confirmation": "required"},
+                {"id": "uninstall", "label": "卸载 WireGuard", "confirmation": "required"},
                 {"id": "configure", "label": "配置接口与对端", "confirmation": "required"},
                 {"id": "enable", "label": "启用 WireGuard", "confirmation": "required"},
                 {"id": "disable", "label": "停用 WireGuard", "confirmation": "required"},
@@ -583,6 +602,10 @@ def install(state):
     if installed():
         return {"ok": True, "changed": False, "message": "WireGuard 依赖已安装", "status": status_view(state)}
     system = platform.system()
+    if system == "Windows":
+        result = windows_ops.install(STATE_DIR)
+        result["status"] = status_view(state)
+        return result
     env = proxy_env(state)
     if system == "Darwin":
         brew = executable("brew")
@@ -624,6 +647,8 @@ def uninstall(state):
         return {"ok": True, "changed": False, "message": "wireguard-tools 未安装", "status": status_view(state)}
     if state.get("enabled") or interface_up(actual_interface(interface_name(state))):
         return {"ok": False, "changed": False, "message": "请先确认隧道已停用，再卸载依赖"}
+    if platform.system() == "Windows":
+        return {"ok": False, "changed": False, "message": "请在 Windows 已安装的应用中卸载 WireGuard；插件不会删除其他隧道"}
     brew = executable("brew")
     if not brew:
         return {"ok": False, "changed": False, "message": "请使用系统包管理器卸载 WireGuard 依赖"}
@@ -656,6 +681,14 @@ def enable(state):
         if transport_error:
             return {"ok": False, "changed": False, "message": transport_error,
                     "status": status_view(state)}
+    if platform.system() == "Windows":
+        result = windows_ops.tunnel("enable", interface_name(state), path, STATE_DIR)
+        state["enabled"] = windows_ops.interface_up(interface_name(state))
+        save_state(state)
+        if not result["ok"]:
+            stop_ssh_transport(interface_name(state))
+        result["status"] = status_view(state)
+        return result
     if on_linux():
         code, out, err = install_system_config(path, state)
         if code == 0:
@@ -664,12 +697,20 @@ def enable(state):
         target = system_config_path(state)
     else:
         code, out, err = run(["sudo", "-n", wg_quick_path(), "up", str(path)], timeout=90)
+        if code != 0 and "password is required" in err.lower():
+            code, out, err = darwin_ops.tunnel("up", wg_quick_path(), path, STATE_DIR)
         target = str(path)
     output = command_output(out, err)
     if code != 0:
         log(err or out)
         stop_ssh_transport(interface_name(state))
         return {"ok": False, "changed": False, "message": sudo_message(output, "up", target), "output": output, "status": status_view(state)}
+    running = interface_up(actual_interface(interface_name(state)))
+    if not running:
+        stop_ssh_transport(interface_name(state))
+        state["enabled"] = False
+        save_state(state)
+        return {"ok": False, "changed": False, "message": "WireGuard 启动命令已结束，但接口未运行", "output": output, "status": status_view(state)}
     state["enabled"] = True
     save_state(state)
     return {"ok": True, "changed": True, "message": "WireGuard 已启用", "output": output, "status": status_view(state)}
@@ -686,6 +727,14 @@ def disable(state):
         state["enabled"] = False
         save_state(state)
         return {"ok": True, "changed": False, "message": "WireGuard 未在运行", "status": status_view(state)}
+    if platform.system() == "Windows":
+        result = windows_ops.tunnel("disable", interface_name(state), path, STATE_DIR)
+        if result["ok"]:
+            stop_ssh_transport(interface_name(state))
+            state["enabled"] = False
+            save_state(state)
+        result["status"] = status_view(state)
+        return result
     if on_linux():
         target = interface_name(state)
         code, out, err = run(["sudo", "-n", wg_quick_path(), "down", target], timeout=60)
@@ -694,6 +743,8 @@ def disable(state):
         display = system_config_path(state)
     else:
         code, out, err = run(["sudo", "-n", wg_quick_path(), "down", str(path)], timeout=60)
+        if code != 0 and "password is required" in err.lower():
+            code, out, err = darwin_ops.tunnel("down", wg_quick_path(), path, STATE_DIR)
         display = str(path)
     output = command_output(out, err)
     if code != 0:
@@ -718,6 +769,12 @@ def operate(action, value):
     if action == "disable":
         return disable(state)
     if action == "probe":
+        if platform.system() == "Windows" and installed() and interface_up(interface_name(state)):
+            windows_ops.latest_handshakes(interface_name(state), STATE_DIR, authorize=True)
+        elif platform.system() == "Darwin" and installed():
+            real_name = actual_interface(interface_name(state))
+            if real_name and interface_up(real_name):
+                darwin_ops.latest_handshakes(real_name, STATE_DIR, authorize=True)
         return {"ok": True, "changed": False, "message": "探测完成", "status": status_view(state)}
     return {"ok": False, "changed": False, "message": f"未声明的操作：{action}"}
 

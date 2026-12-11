@@ -1,0 +1,234 @@
+"""Windows WireGuard lifecycle, using signed official tools and explicit UAC."""
+import base64
+import json
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+import urllib.request
+import uuid
+
+
+def powershell(script, timeout=120):
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def executable(name):
+    for root in [os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"), r"C:\Program Files"]:
+        if root:
+            candidate = Path(root) / "WireGuard" / name
+            if candidate.is_file():
+                return str(candidate)
+    return ""
+
+
+def installed():
+    return bool(executable("wireguard.exe") and executable("wg.exe"))
+
+
+def secure_directory(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    code, _, error = powershell(
+        "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+        "& icacls.exe " + quote(directory) +
+        " /inheritance:r /grant:r ('*'+$sid+':(OI)(CI)F') '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null; "
+        "if($LASTEXITCODE -ne 0){throw 'WireGuard state ACL failed'}", timeout=10)
+    if code:
+        raise OSError("WireGuard private state permissions could not be secured: " + error[-200:])
+
+
+def elevated(script, directory, timeout=120):
+    secure_directory(directory)
+    result_path = directory / ("admin-result-" + uuid.uuid4().hex + ".json")
+    inner = (
+        "$ErrorActionPreference='Stop'; try { " + script +
+        "; @{ok=$true} | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) +
+        " } catch { @{ok=$false;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
+        "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
+    )
+    encoded = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
+    outer = (
+        "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath powershell.exe -Verb RunAs "
+        "-WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded +
+        "' -Wait -PassThru; exit $p.ExitCode"
+    )
+    code, out, error = powershell(outer, timeout)
+    try:
+        result_text = result_path.read_text(encoding="utf-8-sig")
+        result = json.loads(result_text)
+        (directory / "last-admin-result.json").write_text(result_text, encoding="utf-8")
+        if result.get("ok") and not code:
+            return True, ""
+        return False, result.get("message", "管理员操作失败")[:300]
+    except (OSError, ValueError):
+        return False, (error or out or "管理员授权未完成")[-300:]
+    finally:
+        result_path.unlink(missing_ok=True)
+
+
+def install(directory):
+    if installed():
+        return {"ok": True, "changed": False, "message": "WireGuard 已安装"}
+    secure_directory(directory)
+    installer = directory / "wireguard-installer.exe"
+    url = "https://download.wireguard.com/windows-client/wireguard-installer.exe"
+    with urllib.request.urlopen(url, timeout=45) as response:
+        data = response.read((2 << 20) + 1)
+    if len(data) > 2 << 20 or not data.startswith(b"MZ"):
+        return {"ok": False, "changed": False, "message": "WireGuard 官方安装包格式或大小校验失败"}
+    installer.write_bytes(data)
+    verification = (
+        "$sig=Get-AuthenticodeSignature -LiteralPath " + quote(installer) +
+        "; if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=WireGuard LLC(?:,|$)')"
+        "{throw 'Official WireGuard signature verification failed'}"
+    )
+    code, _, _ = powershell("$ErrorActionPreference='Stop'; " + verification, timeout=20)
+    if code:
+        return {"ok": False, "changed": False, "message": "WireGuard LLC 数字签名验证失败，已停止安装"}
+    ok, message = elevated(
+        verification + "; $p=Start-Process -FilePath " + quote(installer) +
+        " -WindowStyle Hidden -Wait -PassThru; if($p.ExitCode -ne 0){throw ('WireGuard installer exit '+$p.ExitCode)}",
+        directory, timeout=480)
+    if not ok:
+        return {"ok": False, "changed": False, "message": message}
+    for _ in range(20):
+        if installed():
+            return {"ok": True, "changed": True, "message": "WireGuard 官方客户端已通过插件安装并验证"}
+        time.sleep(0.5)
+    return {"ok": False, "changed": False, "message": "安装程序已结束，但尚未检测到 WireGuard 可执行文件"}
+
+
+def interface_up(name):
+    code, out, _ = powershell(
+        "Get-Service -Name " + quote("WireGuardTunnel$" + name) +
+        " -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status", timeout=5)
+    return not code and out == "Running"
+
+
+def latest_handshakes(name, directory, authorize=False):
+    result = subprocess.run([executable("wg.exe"), "show", name, "latest-handshakes"],
+                            capture_output=True, text=True, timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if not result.returncode:
+        return result.stdout
+    receipt = directory / "handshakes.json"
+    if authorize:
+        ok, _ = elevated(
+            "$value=& " + quote(executable("wg.exe")) + " show " + quote(name) +
+            " latest-handshakes; if($LASTEXITCODE -ne 0){throw 'WireGuard handshake query failed'}; "
+            "@{at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();value=($value -join \"`n\")} | "
+            "ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(receipt), directory)
+        if not ok:
+            return ""
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8-sig"))
+        if 0 <= time.time() - data["at"] <= 180:
+            return data["value"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
+def listen_port_error(path):
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip().lower() == "listenport":
+            port = int(value.strip())
+            for family, host in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
+                try:
+                    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                        if family == socket.AF_INET6:
+                            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        probe.bind((host, port))
+                except OSError as exc:
+                    if exc.winerror in (10047, 10049):
+                        continue
+                    return f"WireGuard UDP 端口 {port} 无法绑定：端口已被占用或被 Windows 保留，请在插件配置中更换 listenPort"
+    return ""
+
+
+def tunnel(action, name, path, directory):
+    service = quote("WireGuardTunnel$" + name)
+    was_running = interface_up(name)
+    if action == "enable":
+        if not was_running:
+            error = listen_port_error(path)
+            if error:
+                return {"ok": False, "changed": False, "message": error}
+        arguments = "/installtunnelservice " + '"' + str(path) + '"'
+        script = (
+            "$svc=Get-Service -Name " + service + " -ErrorAction SilentlyContinue; "
+            "if($null -eq $svc){$p=Start-Process -FilePath " + quote(executable("wireguard.exe")) +
+            " -ArgumentList " + quote(arguments) + " -WindowStyle Hidden -Wait -PassThru; "
+            "if($p.ExitCode -ne 0){throw ('WireGuard tunnel exit '+$p.ExitCode)}} "
+            "elseif($svc.Status -eq 'Running'){Restart-Service -Name " + service + " -ErrorAction Stop} "
+            "else{Start-Service -Name " + service + " -ErrorAction Stop}; "
+            "$svc=Get-Service -Name " + service + "; "
+            "$svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(15)); Start-Sleep -Seconds 2; "
+            "$svc.Refresh(); if($svc.Status -ne 'Running'){throw 'WireGuard tunnel stopped during startup'}"
+        )
+        fields = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        fields = {key.strip().lower(): value.strip() for key, value in fields.items()}
+        peer = fields.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+        port = fields.get("listenport", "")
+        try:
+            peer = str(ipaddress.ip_address(peer))
+        except ValueError:
+            peer = ""
+        if peer and port.isdigit():
+            rule = quote("AIH-WireGuard-" + name)
+            script += (
+                "; $rule=Get-NetFirewallRule -Name " + rule + " -ErrorAction SilentlyContinue; "
+                "if($rule){$rule | Remove-NetFirewallRule}; "
+                "New-NetFirewallRule -Name " + rule + " -DisplayName " + rule +
+                " -Direction Inbound -Action Allow -Protocol UDP -LocalPort " + port +
+                " -RemoteAddress " + quote(peer) + " -Profile Any | Out-Null"
+            )
+            family = "IPv6" if ":" in peer else "IPv4"
+            default = "::/0" if family == "IPv6" else "0.0.0.0/0"
+            prefix = peer + ("/128" if family == "IPv6" else "/32")
+            route = (
+                "$physical=@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -ExpandProperty ifIndex); "
+                "$gateway=Get-NetRoute -AddressFamily " + family + " -DestinationPrefix " + quote(default) +
+                " | Where-Object {$physical -contains $_.InterfaceIndex} | Sort-Object RouteMetric | Select-Object -First 1; "
+                "if($null -eq $gateway){throw 'WireGuard has no active physical default route'}; "
+                "$existing=Get-NetRoute -DestinationPrefix " + quote(prefix) +
+                " -InterfaceIndex $gateway.InterfaceIndex -ErrorAction SilentlyContinue; "
+                "if(!$existing){$owned=New-NetRoute -DestinationPrefix " + quote(prefix) +
+                " -InterfaceIndex $gateway.InterfaceIndex -NextHop $gateway.NextHop -PolicyStore ActiveStore -RouteMetric 1; "
+                "$owned | Select-Object DestinationPrefix,InterfaceIndex,NextHop | ConvertTo-Json -Compress | "
+                "Set-Content -Encoding UTF8 -LiteralPath " + quote(directory / "endpoint-route.json") + "}; "
+            )
+            script = route + script
+    else:
+        arguments = "/uninstalltunnelservice " + name
+        script = (
+            "$p=Start-Process -FilePath " + quote(executable("wireguard.exe")) +
+            " -ArgumentList " + quote(arguments) +
+            " -WindowStyle Hidden -Wait -PassThru; if($p.ExitCode -ne 0){throw ('WireGuard tunnel exit '+$p.ExitCode)}; "
+            "if(Get-Service -Name " + service + " -ErrorAction SilentlyContinue){throw 'WireGuard tunnel service still exists'}"
+        )
+        script += "; Get-NetFirewallRule -Name " + quote("AIH-WireGuard-" + name) + " -ErrorAction SilentlyContinue | Remove-NetFirewallRule"
+        route_path = quote(directory / "endpoint-route.json")
+        script += (
+            "; if(Test-Path -LiteralPath " + route_path + "){$owned=Get-Content -LiteralPath " + route_path +
+            " | ConvertFrom-Json; Get-NetRoute -DestinationPrefix $owned.DestinationPrefix -InterfaceIndex $owned.InterfaceIndex "
+            "-NextHop $owned.NextHop -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; Remove-Item -LiteralPath " + route_path + "}"
+        )
+    ok, message = elevated(script, directory)
+    running = interface_up(name)
+    if ok and ((action == "enable" and not running) or (action == "disable" and running)):
+        ok, message = False, "WireGuard 服务实际状态与请求不一致，请检查隧道启动日志"
+    return {"ok": ok, "changed": was_running != running, "message": message or ("WireGuard 服务已运行；对端握手仍需验证" if action == "enable" else "WireGuard 已停用")}
