@@ -7,19 +7,20 @@ import shlex
 import subprocess
 import tempfile
 import time
-import uuid
+import authorization_receipt
 
 
-def authorized(command, directory, timeout=180):
+def authorized(command, directory, timeout=180, operation="administrator-command"):
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
-    label = "cn.aih.wireguard.authorization." + uuid.uuid4().hex
+    receipt = authorization_receipt.begin(directory, operation)
+    label = "cn.aih.wireguard.authorization." + receipt["requestId"]
     files = {}
-    for kind in ["output", "status", "error", "plist"]:
+    for kind in ["output", "status", "error", "plist", "started"]:
         descriptor, name = tempfile.mkstemp(prefix="wg-" + kind + "-", suffix=".plist" if kind == "plist" else ".log", dir=directory)
         os.close(descriptor)
         files[kind] = Path(name)
-    command = "{ " + command + "; } >" + shlex.quote(str(files["output"])) + " 2>&1"
+    command = "{ printf started >" + shlex.quote(str(files["started"])) + "; " + command + "; } >" + shlex.quote(str(files["output"])) + " 2>&1"
     status_command = "printf '%s' "
     status_target = " >" + shlex.quote(str(files["status"]))
     script = (
@@ -42,16 +43,27 @@ def authorized(command, directory, timeout=180):
             capture_output=True, text=True, timeout=10,
         )
         if process.returncode:
+            authorization_receipt.save(directory, receipt, "launch-failed", process.returncode)
             return process.returncode, "", process.stderr
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             status = files["status"].read_text().strip()
             if status:
-                return int(status), files["output"].read_text(errors="replace"), files["error"].read_text(errors="replace")
+                code = int(status)
+                phase = "succeeded" if code == 0 else "command-failed"
+                if code == -128:
+                    phase = "authorization-canceled"
+                elif not files["started"].stat().st_size:
+                    phase = "launch-failed"
+                    code = code or 1
+                authorization_receipt.save(directory, receipt, phase, code)
+                return code, files["output"].read_text(errors="replace"), files["error"].read_text(errors="replace")
             time.sleep(0.2)
-        return 1, "", "macOS 管理员授权未完成或已超时"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", "macOS 管理员授权未完成：" + str(exc)
+        authorization_receipt.save(directory, receipt, "command-timeout" if files["started"].stat().st_size else "authorization-timeout")
+        return 1, "", authorization_receipt.failure(directory, "macOS")
+    except (OSError, subprocess.TimeoutExpired):
+        authorization_receipt.save(directory, receipt, "launch-failed")
+        return 1, "", authorization_receipt.failure(directory, "macOS")
     finally:
         subprocess.run(["/bin/launchctl", "bootout", target + "/" + label], capture_output=True, timeout=10)
         for path in files.values():
@@ -117,13 +129,9 @@ def diagnostics(name, directory, authorize=False):
             shlex.join(["/opt/homebrew/bin/wg", "show", name, field]) + " || exit $?"
             for field in DIAGNOSTIC_FIELDS
         )
-        code, output, error = authorized(command, directory)
+        code, output, error = authorized(command, directory, operation="verify-handshake")
         if code:
-            if code == -128:
-                raise DiagnosticsError("macOS 管理员授权已取消，尚未读取握手信息")
-            if "超时" in error:
-                raise DiagnosticsError("macOS 管理员授权等待超时，尚未读取握手信息；请处理系统授权后重新验证")
-            raise DiagnosticsError("macOS 管理员授权未完成或公开握手信息读取失败；请检查系统授权与 WireGuard 接口后重新验证")
+            raise DiagnosticsError(authorization_receipt.failure(directory, "macOS"))
         fields = {}
         key = ""
         for line in output.splitlines():

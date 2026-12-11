@@ -8,7 +8,7 @@ import socket
 import subprocess
 import time
 import urllib.request
-import uuid
+import authorization_receipt
 
 
 def powershell(script, timeout=120):
@@ -52,33 +52,51 @@ def secure_directory(directory):
         raise OSError("WireGuard private state permissions could not be secured: " + error[-200:])
 
 
-def elevated(script, directory, timeout=120):
+def elevated(script, directory, timeout=120, operation="administrator-command"):
     secure_directory(directory)
-    result_path = directory / ("admin-result-" + uuid.uuid4().hex + ".json")
+    receipt = authorization_receipt.begin(directory, operation)
+    result_path = directory / ("admin-result-" + receipt["requestId"] + ".json")
+    started_path = directory / ("admin-started-" + receipt["requestId"])
     inner = (
-        "$ErrorActionPreference='Stop'; try { " + script +
+        "$ErrorActionPreference='Stop'; try { 'started' | Set-Content -LiteralPath " + quote(started_path) + "; " + script +
         "; @{ok=$true} | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) +
         " } catch { @{ok=$false;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
         "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
     )
     encoded = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
     outer = (
-        "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath powershell.exe -Verb RunAs "
+        "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath powershell.exe -Verb RunAs "
         "-WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded +
-        "' -Wait -PassThru; exit $p.ExitCode"
+        "' -Wait -PassThru; exit $p.ExitCode } catch { "
+        "$native=$_.Exception.NativeErrorCode; if($null -eq $native -and $_.Exception.InnerException)"
+        "{$native=$_.Exception.InnerException.NativeErrorCode}; "
+        "@{ok=$false;authorizationError=$native} | ConvertTo-Json -Compress | "
+        "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
     )
-    code, out, error = powershell(outer, timeout)
     try:
+        code, _, _ = powershell(outer, timeout)
         result_text = result_path.read_text(encoding="utf-8-sig")
         result = json.loads(result_text)
         (directory / "last-admin-result.json").write_text(result_text, encoding="utf-8")
-        if result.get("ok") and not code:
+        phase = "succeeded" if result.get("ok") and not code else "command-failed"
+        native = result.get("authorizationError")
+        if "authorizationError" in result:
+            phase = "authorization-canceled" if native == 1223 else "launch-failed"
+        elif not started_path.exists():
+            phase = "receipt-invalid"
+        authorization_receipt.save(directory, receipt, phase, native if native is not None else code)
+        if phase == "succeeded":
             return True, ""
-        return False, result.get("message", "管理员操作失败")[:300]
+        return False, (result.get("message") or authorization_receipt.failure(directory, "Windows"))[:300]
+    except subprocess.TimeoutExpired:
+        authorization_receipt.save(directory, receipt, "command-timeout" if started_path.exists() else "authorization-timeout")
+        return False, authorization_receipt.failure(directory, "Windows")
     except (OSError, ValueError):
-        return False, (error or out or "管理员授权未完成")[-300:]
+        authorization_receipt.save(directory, receipt, "receipt-invalid")
+        return False, authorization_receipt.failure(directory, "Windows")
     finally:
         result_path.unlink(missing_ok=True)
+        started_path.unlink(missing_ok=True)
 
 
 def install(directory):
@@ -145,13 +163,13 @@ def diagnostics_script(name, directory):
 def diagnostics(name, directory, authorize=False):
     if authorize:
         try:
-            ok, _ = elevated(diagnostics_script(name, directory), directory, timeout=180)
+            ok, _ = elevated(diagnostics_script(name, directory), directory, timeout=180, operation="verify-handshake")
         except subprocess.TimeoutExpired:
             raise DiagnosticsError("Windows 管理员授权等待超时，尚未读取握手信息；请处理 UAC 后重新验证") from None
         except OSError:
             raise DiagnosticsError("Windows 握手诊断无法启动；请检查 WireGuard 工具和插件状态目录权限") from None
         if not ok:
-            raise DiagnosticsError("Windows 管理员授权未完成或公开握手信息读取失败；请检查 UAC 与 WireGuard 服务后重新验证")
+            raise DiagnosticsError(authorization_receipt.failure(directory, "Windows"))
     try:
         data = json.loads((directory / "diagnostics.json").read_text(encoding="utf-8-sig"))
         if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:

@@ -37,6 +37,12 @@ dialog. A failed or timed-out authorization reports a diagnostic error and
 must not be reported as a failed peer handshake or reuse a previous operation's
 output.
 
+Authorization requests also persist `authorization.json` with a unique request
+ID, operation, timestamps, phase, and numeric exit code. The phases distinguish
+an authorization cancellation or timeout from failure after the privileged
+command started. The receipt contains no command text, keys, or raw output;
+status polling never requests elevation or refreshes this receipt.
+
 ## Install
 
 Via WebUI: configure `proxyUrl` first if the Server process has no outbound
