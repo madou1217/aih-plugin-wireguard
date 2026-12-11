@@ -9,6 +9,7 @@ Version is reported, never enforced. State lives under
 $HOME/.ai_home/plugin-state/network.wireguard/ with 0600 config files.
 """
 import atexit
+import authorization_receipt
 import base64
 import json
 import os
@@ -31,7 +32,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.15"
+PLUGIN_VERSION = "0.2.16"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -545,6 +546,7 @@ def describe():
                 {"id": "disable", "label": "停用 WireGuard", "confirmation": "required"},
                 {"id": "probe", "label": "探测接口状态", "confirmation": "none"},
                 {"id": "verify-handshake", "label": "授权验证对端握手", "confirmation": "required"},
+                {"id": "authorization-status", "label": "查看授权回执", "confirmation": "none"},
             ],
             "config": {
                 "schema": {
@@ -778,6 +780,8 @@ def diagnostics_output(state):
 
 def operate(action, value):
     state = load_state()
+    if action == "authorization-status":
+        return {**authorization_receipt.view(STATE_DIR), "status": status_view(state)}
     if action == "install":
         return install(state)
     if action == "uninstall":
@@ -815,6 +819,8 @@ def handle_invoke(value):
     if kind == "status":
         return {"schemaVersion": 1, "kind": "status", "status": status_view()}
     if kind == "operate":
+        if value.get("action") == "authorization-status":
+            return operate("authorization-status", None)
         if not _OPERATION_LOCK.acquire(blocking=False):
             return {"ok": False, "changed": False, "message": "WireGuard 操作正在进行；请等待系统授权完成"}
         try:

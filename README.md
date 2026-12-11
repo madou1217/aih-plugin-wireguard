@@ -3,7 +3,7 @@
 AIH `network.connector` plugin for **WireGuard**.
 
 - Connector id: `wireguard`
-- Operations: `install`, `uninstall`, `configure`, `enable`, `restart`, `disable`, `probe`, `verify-handshake`
+- Operations: `install`, `uninstall`, `configure`, `enable`, `restart`, `disable`, `probe`, `verify-handshake`, `authorization-status`
 - Version is reported, never enforced. `engines.aih` is wide (`>=0.0.0`).
 
 ## What it does
@@ -42,6 +42,10 @@ ID, operation, timestamps, phase, and numeric exit code. The phases distinguish
 an authorization cancellation or timeout from failure after the privileged
 command started. The receipt contains no command text, keys, or raw output;
 status polling never requests elevation or refreshes this receipt.
+Use `authorization-status` (查看授权回执) in the plugin page to read the last
+request ID, operation, phase, timestamps, and exit code without administrator
+access. It remains readable while a lifecycle operation waits for authorization;
+reading a successful historical receipt does not verify the current handshake.
 
 ## Install
 
