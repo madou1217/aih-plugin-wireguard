@@ -32,7 +32,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.23"
+PLUGIN_VERSION = "0.2.25"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -695,6 +695,8 @@ def enable(state):
         if not result["ok"]:
             stop_ssh_transport(interface_name(state))
         result["status"] = status_view(state)
+        if result.get("ok") and result["status"].get("connectivity", {}).get("confidence") == "verified":
+            result["message"] = "WireGuard 服务已运行，对端握手已验证"
         return result
     if on_linux():
         code, out, err = install_system_config(path, state)
@@ -753,9 +755,9 @@ def disable(state):
             run(["sudo", "-n", "rm", "-f", system_config_path(state)], timeout=30)
         display = system_config_path(state)
     else:
-        code, out, err = run(["sudo", "-n", wg_quick_path(), "down", str(path)], timeout=60)
-        if code != 0 and "password is required" in err.lower():
-            code, out, err = darwin_ops.tunnel("down", wg_quick_path(), path, STATE_DIR)
+        # The same persistent service owns startup and teardown; a cached sudo
+        # ticket must not bypass removal of its LaunchDaemon and root config.
+        code, out, err = darwin_ops.tunnel("down", wg_quick_path(), path, STATE_DIR)
         display = str(path)
     output = command_output(out, err)
     if code != 0:

@@ -100,12 +100,20 @@ def tunnel(action, quick, path, directory):
         command += "if [ -f " + shlex.quote(str(root_config)) + " ]; then " + environment
         command += shlex.join([quick, "down", str(root_config)]) + " >/dev/null 2>&1 || true; else " + environment
         command += shlex.join([quick, "down", str(path)]) + " >/dev/null 2>&1 || true; fi; fi; "
+        # bootout may leave the previous name file until its process exits.
+        # A stale name is never evidence that this launch has a usable socket.
+        command += shlex.join(["/bin/rm", "-f", str(mapping)]) + " && "
         command += "/usr/bin/install -d -m 700 -o root -g wheel " + shlex.quote(str(root_dir)) + " && "
         command += shlex.join(["/usr/bin/install", "-m", "600", "-o", "root", "-g", "wheel", str(path), str(root_config)]) + " && "
         command += shlex.join(["/usr/bin/install", "-m", "644", "-o", "root", "-g", "wheel", str(staged), str(system_plist)]) + " && "
         command += shlex.join(["/bin/launchctl", "bootstrap", "system", str(system_plist)])
         command += "; code=$?; [ \"$code\" -eq 0 ] || exit \"$code\"; "
-        command += "count=0; while [ ! -f " + shlex.quote(str(mapping)) + " ] && [ \"$count\" -lt 50 ]; do /bin/sleep 0.2; count=$((count + 1)); done; "
+        command += "interface=''; deadline=$(($(/bin/date +%s) + 12)); while :; do "
+        command += "candidate=$(/bin/cat " + shlex.quote(str(mapping)) + " 2>/dev/null) || candidate=''; "
+        command += "case \"$candidate\" in utun*[!0-9]*|utun) ;; utun[0-9]*) "
+        command += "if [ -S \"/var/run/wireguard/$candidate.sock\" ] && /opt/homebrew/bin/wg show \"$candidate\" peers >/dev/null 2>&1; then interface=$candidate; break; fi;; esac; "
+        command += "[ \"$(/bin/date +%s)\" -ge \"$deadline\" ] && break; /bin/sleep 0.2; done; "
+        command += "[ -n \"$interface\" ] || { printf '%s\\n' 'WireGuard interface did not become ready within 12 seconds'; exit 1; }; "
         command += "/bin/chmod 644 " + shlex.quote(str(mapping)) + " || exit $?; "
         # Read public telemetry while this lifecycle command is already authorized.
         # A running interface and a recent configured-peer handshake remain distinct.
@@ -121,7 +129,7 @@ def tunnel(action, quick, path, directory):
                     record_diagnostics(output, directory)
                 except DiagnosticsError as exc:
                     return 1, output, str(exc)
-            return code, output, error
+            return code, output, (output.strip() or error) if code else error
         finally:
             staged.unlink(missing_ok=True)
     command = "/bin/launchctl bootout system/" + shlex.quote(label) + " >/dev/null 2>&1 || true; "

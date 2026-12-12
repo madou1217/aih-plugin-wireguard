@@ -13,6 +13,7 @@ AIH `network.connector` plugin for **WireGuard**.
   (directory 0700, config 0600).
 - Generates a standard tunnel configuration. Windows uses its official tunnel service and UAC; macOS uses wg-quick with the standard administrator authorization dialog; Linux uses provisioned sudo access.
 - Checks the actual service/interface after startup. A successful command alone never proves a running tunnel.
+- macOS clears its previous mapping before launching the owned service, then waits up to 12 seconds for a valid mapped socket and a readable WireGuard interface. Stop removes the same persistent service and root configuration. Lifecycle failures preserve the actual command error.
 - The launcher disables Python bytecode writes so signed extracted files stay immutable across restart.
 - `install` / `uninstall` use Homebrew (`wireguard-tools`, plus `wireguard-go` on macOS) and return the
   command output for the WebUI log panel.
