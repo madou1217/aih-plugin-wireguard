@@ -329,7 +329,7 @@ def tunnel(action, name, path, directory):
 
 
 def private_routing_script(name, directory, enable, local_address=""):
-    """Scope routed IPv4 reception to a verified WireGuard adapter identity."""
+    """Bind recovery to adapter GUID; Windows may renumber the same adapter."""
     previous = quote(directory / "private-routing-before.json")
     script = (
         "$interface=@(Get-NetIPInterface -InterfaceAlias " + quote(name) +
@@ -340,7 +340,6 @@ def private_routing_script(name, directory, enable, local_address=""):
         "$before=$null; if(Test-Path -LiteralPath " + previous + "){"
         "$before=Get-Content -LiteralPath " + previous + " -Raw | ConvertFrom-Json; "
         "if($before.interfaceAlias -ne $interface.InterfaceAlias -or "
-        "$before.interfaceIndex -ne $interface.InterfaceIndex -or "
         "$before.interfaceGuid -ne [string]$adapter.InterfaceGuid -or "
         "$before.weakHostSend -notin @('Enabled','Disabled') -or "
         "$before.weakHostReceive -notin @('Enabled','Disabled'))"
@@ -395,7 +394,6 @@ def private_source_routing_script(name, directory, enable, local_address=""):
         "$sourceNIC=$sourceNIC[0]; "
         "$sourceIF=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $sourceIP.InterfaceIndex -ErrorAction Stop; "
         "if($sourceBefore -and ($sourceBefore.interfaceAlias -ne $sourceIF.InterfaceAlias -or "
-        "$sourceBefore.interfaceIndex -ne $sourceIF.InterfaceIndex -or "
         "$sourceBefore.interfaceGuid -ne [string]$sourceNIC.InterfaceGuid -or "
         "$sourceBefore.weakHostSend -notin @('Enabled','Disabled')))"
         "{throw 'Private source adapter changed; retain recovery record'}; "

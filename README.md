@@ -157,8 +157,10 @@ plugin state directory. Restart reapplies the opt-in setting to that same adapte
 `restore-private-routing` verifies restoration before deleting the original record;
 disabling the tunnel restores the values before removing its service. A mismatched
 adapter identity stops the operation and retains the recovery record.
-Both adapter identities and original settings are checked when reapplying or
-restoring. Other network interfaces, firewall rules, authentication, and encryption
+Both adapter aliases, GUIDs and original settings are checked when reapplying or
+restoring. Windows can assign a new interface index after a service restart; the
+current index is resolved only after the same adapter GUID is verified. A change
+of GUID still stops the operation and retains the original recovery record. Other network interfaces, firewall rules, authentication, and encryption
 are unchanged. The peer's AllowedIPs must already include the specific routed /32.
 AIH labels this path as a private address carried by WireGuard; it is not an
 independent physical LAN or extra bandwidth.
