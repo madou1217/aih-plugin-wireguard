@@ -137,6 +137,13 @@ must point its WireGuard `Endpoint` at `127.0.0.1:<remoteUdpPort>`.
 
 ## Routed private addresses on Windows
 
+Windows administrator operations wait for the exact request's result receipt,
+not the entire elevated process tree. If a completed result arrives after the
+wait expires, `authorization-status` reconciles that request and reports the
+late completion without another UAC prompt. A timeout alone does not prove that
+the command never ran. Read-only diagnostics must use Python `-B` to keep signed
+plugin directories immutable.
+
 `enable-private-routing` uses the normal UAC flow to enable WeakHostSend and
 WeakHostReceive on this WireGuard interface for IPv4. This is needed only when
 an authenticated peer routes this host's physical private IP through the tunnel.

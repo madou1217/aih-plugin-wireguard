@@ -87,15 +87,23 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
         "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath ($PSHOME+'\\powershell.exe') -Verb RunAs "
         "-WorkingDirectory " + quote(Path.home()) + " "
         "-WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded +
-        "' -Wait -PassThru; exit $p.ExitCode } catch { "
+        "' -PassThru; exit 0 } catch { "
         "$native=$null; $cause=$_.Exception; while($null -ne $cause){"
         "if($cause -is [ComponentModel.Win32Exception]){$native=$cause.NativeErrorCode;break}; "
         "$cause=$cause.InnerException}; "
         "@{ok=$false;authorizationError=$native;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
         "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
     )
+    keep_result = False
+    deadline = time.monotonic() + timeout
     try:
         code, _, _ = powershell(outer, timeout)
+        # Start-Process -Wait also waits for descendant processes. The signed
+        # operation's own receipt is the completion boundary, not that tree.
+        while not result_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not result_path.is_file():
+            raise subprocess.TimeoutExpired("administrator receipt", timeout)
         result_text = result_path.read_text(encoding="utf-8-sig")
         result = json.loads(result_text)
         (directory / "last-admin-result.json").write_text(result_text, encoding="utf-8")
@@ -110,13 +118,15 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
             return True, ""
         return False, (result.get("message") or authorization_receipt.failure(directory, "Windows"))[:300]
     except subprocess.TimeoutExpired:
+        keep_result = True
         authorization_receipt.save(directory, receipt, "command-timeout" if started_path.exists() else "authorization-timeout")
         return False, authorization_receipt.failure(directory, "Windows")
     except (OSError, ValueError):
         authorization_receipt.save(directory, receipt, "receipt-invalid")
         return False, authorization_receipt.failure(directory, "Windows")
     finally:
-        result_path.unlink(missing_ok=True)
+        if not keep_result:
+            result_path.unlink(missing_ok=True)
         started_path.unlink(missing_ok=True)
         script_path.unlink(missing_ok=True)
 

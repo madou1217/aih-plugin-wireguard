@@ -12,7 +12,7 @@ import uuid
 PHASE_LABELS = {
     "authorization-requested": "等待系统授权或命令回执",
     "authorization-canceled": "系统授权已取消，尚未执行命令",
-    "authorization-timeout": "系统授权等待超时，尚未执行命令",
+    "authorization-timeout": "系统授权等待超时，执行状态待核对",
     "command-timeout": "系统授权后命令超时",
     "command-failed": "系统授权后命令执行失败",
     "launch-failed": "系统授权任务未能启动",
@@ -52,7 +52,7 @@ def failure(directory, platform_name):
         return platform_name + " 无法读取本次授权回执，尚未验证握手"
     labels = {
         "authorization-canceled": "系统授权已取消，尚未执行读取命令",
-        "authorization-timeout": "系统授权等待超时，尚未执行读取命令",
+        "authorization-timeout": "系统授权等待超时，执行状态待核对",
         "command-timeout": "系统授权后读取命令超时",
         "command-failed": "系统授权已完成，但公开握手信息读取失败",
         "launch-failed": "系统授权任务未能启动",
@@ -82,12 +82,29 @@ def view(directory):
         times = [receipt.get(key) for key in ("requestedAt", "updatedAt")]
         if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in times):
             raise ValueError("invalid authorization timestamp")
+        # The UAC launcher can outlive its caller. Reconcile only this exact
+        # request's protected result, without displaying commands or raw output.
+        if phase in ("authorization-timeout", "command-timeout", "receipt-invalid"):
+            result_path = directory / ("admin-result-" + request_id + ".json")
+            try:
+                if result_path.stat().st_size > 8192:
+                    raise ValueError("oversized administrator result")
+                result = json.loads(result_path.read_text(encoding="utf-8-sig"))
+                if type(result.get("ok")) is bool and "authorizationError" not in result:
+                    phase = "succeeded" if result["ok"] else "command-failed"
+                    receipt["completedAfterWait"] = True
+                    save(directory, receipt, phase, 0 if result["ok"] else 1)
+                    times[1] = receipt["updatedAt"]
+            except (OSError, ValueError, AttributeError):
+                pass
         output = ["请求编号: " + request_id,
                   "操作: " + ("握手诊断" if operation == "verify-handshake" else "管理员命令"),
                   "阶段: " + PHASE_LABELS[phase]]
         for label, value in zip(("请求时间", "更新时间"), times):
             output.append(label + ": " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value)))
         code = receipt.get("exitCode")
+        if receipt.get("completedAfterWait") is True:
+            output.append("执行回执在等待超时后到达，现已核对")
         if type(code) is int and -(2**31) <= code < 2**32:
             output.append("系统退出码: " + str(code))
         return {"ok": True, "changed": False,
