@@ -32,7 +32,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.19"
+PLUGIN_VERSION = "0.2.20"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -547,7 +547,7 @@ def describe():
                 {"id": "probe", "label": "探测接口状态", "confirmation": "none"},
                 {"id": "verify-handshake", "label": "授权验证对端握手", "confirmation": "required"},
                 {"id": "authorization-status", "label": "查看授权回执", "confirmation": "none"},
-                *([{"id": "enable-private-routing", "label": "启用本机私网地址经隧道访问", "confirmation": "required"},
+                *([{"id": "enable-private-routing", "label": "启用本机私网地址经隧道访问", "inputKind": "custom", "confirmation": "required"},
                    {"id": "restore-private-routing", "label": "恢复隧道私网收发限制", "confirmation": "required"}]
                   if platform.system() == "Windows" else []),
             ],
@@ -794,7 +794,10 @@ def operate(action, value):
     if action in ("enable-private-routing", "restore-private-routing"):
         if platform.system() != "Windows":
             return {"ok": False, "changed": False, "message": "此操作仅用于 Windows 隧道的 strong-host 收发限制"}
-        result = windows_ops.routed_services(interface_name(state), STATE_DIR, action == "enable-private-routing")
+        local_address = value.get("localAddress", "") if isinstance(value, dict) else ""
+        if not isinstance(local_address, str):
+            return {"ok": False, "changed": False, "message": "localAddress 必须是 IPv4 地址字符串"}
+        result = windows_ops.routed_services(interface_name(state), STATE_DIR, action == "enable-private-routing", local_address.strip())
         result["status"] = status_view(state)
         return result
     if action in ("enable", "restart"):

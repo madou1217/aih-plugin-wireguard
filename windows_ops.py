@@ -318,8 +318,8 @@ def tunnel(action, name, path, directory):
             "-NextHop $owned.NextHop -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; Remove-Item -LiteralPath " + route_path + "}"
         )
     if action == "enable":
-        script += "; if(Test-Path -LiteralPath " + quote(directory / "private-routing-before.json") + "){" + private_routing_script(name, directory, True) + "}; " + diagnostics_script(name, directory)
-    elif was_running and (directory / "private-routing-before.json").exists():
+        script += "; if((Test-Path -LiteralPath " + quote(directory / "private-routing-before.json") + ") -or (Test-Path -LiteralPath " + quote(directory / "private-routing-source-before.json") + ")){" + private_routing_script(name, directory, True) + "}; " + diagnostics_script(name, directory)
+    elif was_running and any((directory / p).exists() for p in ("private-routing-before.json", "private-routing-source-before.json")):
         script = private_routing_script(name, directory, False) + "; " + script
     ok, message = elevated(script, directory)
     running = interface_up(name)
@@ -328,7 +328,7 @@ def tunnel(action, name, path, directory):
     return {"ok": ok, "changed": was_running != running, "message": message or ("WireGuard 服务已运行；对端握手仍需验证" if action == "enable" else "WireGuard 已停用")}
 
 
-def private_routing_script(name, directory, enable):
+def private_routing_script(name, directory, enable, local_address=""):
     """Scope routed IPv4 reception to a verified WireGuard adapter identity."""
     previous = quote(directory / "private-routing-before.json")
     script = (
@@ -370,13 +370,71 @@ def private_routing_script(name, directory, enable):
             "{throw 'WireGuard private routing restore verification failed'}; "
             "Remove-Item -LiteralPath " + previous + " -ErrorAction Stop}"
         )
-    return script
+    return script + "; " + private_source_routing_script(name, directory, enable, local_address)
 
 
-def routed_services(name, directory, enable):
-    """Apply or restore only this tunnel's routed private-address setting."""
+def private_source_routing_script(name, directory, enable, local_address=""):
+    """Opt in only the physical owner of an explicit private IPv4 address."""
+    previous = quote(directory / "private-routing-source-before.json")
+    script = (
+        "$sourceBefore=$null; if(Test-Path -LiteralPath " + previous + "){"
+        "$sourceBefore=Get-Content -LiteralPath " + previous + " -Raw | ConvertFrom-Json}; "
+        "$sourceAddress=" + quote(local_address) + "; "
+        "if($sourceBefore){"
+        "if($sourceAddress -and $sourceAddress -ne $sourceBefore.address)"
+        "{throw 'Restore the previous private source address before choosing another'}; "
+        "$sourceAddress=[string]$sourceBefore.address}; "
+        "if($sourceAddress){"
+        "$sourceIPs=@(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $sourceAddress -ErrorAction Stop); "
+        "if($sourceIPs.Count -ne 1){throw 'Expected one owner of the explicit private address'}; "
+        "$sourceIP=$sourceIPs[0]; "
+        "$sourceNIC=@(Get-NetAdapter -Physical | Where-Object InterfaceIndex -eq $sourceIP.InterfaceIndex); "
+        "if($sourceNIC.Count -ne 1 -or $sourceNIC[0].Status -ne 'Up' -or "
+        "$sourceNIC[0].Name -eq " + quote(name) + ")"
+        "{throw 'Private source address must belong to one active physical adapter'}; "
+        "$sourceNIC=$sourceNIC[0]; "
+        "$sourceIF=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $sourceIP.InterfaceIndex -ErrorAction Stop; "
+        "if($sourceBefore -and ($sourceBefore.interfaceAlias -ne $sourceIF.InterfaceAlias -or "
+        "$sourceBefore.interfaceIndex -ne $sourceIF.InterfaceIndex -or "
+        "$sourceBefore.interfaceGuid -ne [string]$sourceNIC.InterfaceGuid -or "
+        "$sourceBefore.weakHostSend -notin @('Enabled','Disabled')))"
+        "{throw 'Private source adapter changed; retain recovery record'}; "
+    )
+    if enable:
+        script += (
+            "if(!$sourceBefore){@{address=$sourceAddress;interfaceAlias=$sourceIF.InterfaceAlias;"
+            "interfaceIndex=$sourceIF.InterfaceIndex;interfaceGuid=[string]$sourceNIC.InterfaceGuid;"
+            "weakHostSend=[string]$sourceIF.WeakHostSend} | ConvertTo-Json -Compress | "
+            "Set-Content -Encoding UTF8 -LiteralPath " + previous + "}; "
+            "Set-NetIPInterface -InterfaceIndex $sourceIF.InterfaceIndex -AddressFamily IPv4 "
+            "-WeakHostSend Enabled -ErrorAction Stop; "
+            "$sourceVerified=Get-NetIPInterface -InterfaceIndex $sourceIF.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop; "
+            "if($sourceVerified.WeakHostSend -ne 'Enabled'){throw 'Private source return route verification failed'}"
+        )
+    else:
+        script += (
+            "if($sourceBefore){"
+            "Set-NetIPInterface -InterfaceIndex $sourceIF.InterfaceIndex -AddressFamily IPv4 "
+            "-WeakHostSend $sourceBefore.weakHostSend -ErrorAction Stop; "
+            "$sourceVerified=Get-NetIPInterface -InterfaceIndex $sourceIF.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop; "
+            "if([string]$sourceVerified.WeakHostSend -ne $sourceBefore.weakHostSend)"
+            "{throw 'Private source return route restore failed'}; "
+            "Remove-Item -LiteralPath " + previous + " -ErrorAction Stop}"
+        )
+    return script + "}"
+
+
+def routed_services(name, directory, enable, local_address=""):
+    """Apply or restore this tunnel and an explicitly selected source owner."""
+    if local_address:
+        try:
+            address = ipaddress.ip_address(local_address)
+            if not isinstance(address, ipaddress.IPv4Address) or not address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified:
+                raise ValueError("Expected private IPv4 address")
+        except ValueError:
+            return {"ok": False, "changed": False, "message": "localAddress 必须是本机物理网卡的私有 IPv4 地址"}
     if not interface_up(name):
         return {"ok": False, "changed": False, "message": "WireGuard 隧道未运行，请先启用隧道"}
-    ok, message = elevated(private_routing_script(name, directory, enable), directory)
+    ok, message = elevated(private_routing_script(name, directory, enable, local_address), directory)
     return {"ok": ok, "changed": ok,
-            "message": message or ("WireGuard IPv4 私网路由收发已启用；仅当前隧道，原值已保存" if enable else "WireGuard IPv4 私网路由收发已恢复原值")}
+            "message": message or ("WireGuard 私网路由已启用；指定源地址所属网卡的回程已处理，原值已保存" if enable else "WireGuard 隧道及指定源地址网卡的私网收发已恢复原值")}

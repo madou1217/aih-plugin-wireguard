@@ -147,12 +147,18 @@ plugin directories immutable.
 `enable-private-routing` uses the normal UAC flow to enable WeakHostSend and
 WeakHostReceive on this WireGuard interface for IPv4. This is needed only when
 an authenticated peer routes this host's physical private IP through the tunnel.
+Provide `{"localAddress":"192.168.1.20"}` with the host's actual private IPv4
+address to also enable WeakHostSend on its physical owner. Windows otherwise
+chooses the physical default route for replies with that source address. The
+operation verifies that exactly one active physical adapter owns the address;
+it never enables WeakHostReceive on the physical adapter.
 The previous values, adapter GUID and interface index are saved in the protected
 plugin state directory. Restart reapplies the opt-in setting to that same adapter.
 `restore-private-routing` verifies restoration before deleting the original record;
 disabling the tunnel restores the values before removing its service. A mismatched
 adapter identity stops the operation and retains the recovery record.
-Other network interfaces, firewall rules, authentication, and encryption are
-unchanged. The peer's AllowedIPs must already include the specific routed /32.
+Both adapter identities and original settings are checked when reapplying or
+restoring. Other network interfaces, firewall rules, authentication, and encryption
+are unchanged. The peer's AllowedIPs must already include the specific routed /32.
 AIH labels this path as a private address carried by WireGuard; it is not an
 independent physical LAN or extra bandwidth.
