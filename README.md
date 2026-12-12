@@ -180,3 +180,13 @@ wait timeout the request files remain available to a late approved operation; a
 status read can reconcile that exact request's receipt. A pending authorization
 or an existing tunnel interface never establishes connectivity. No system
 consent settings are modified and no approval is automated.
+
+## Guided connection workspace
+
+The AIH plugin workspace separates connection overview, configuration, and
+diagnostics. The authenticated status projection reports only allowlisted
+non-secret configuration values, configured field names, configuration
+completeness, and whether saved changes still need applying. Secret values
+are never returned. Saving a configuration does not claim that it is active.
+Successful connection application clears the pending flag; failed application
+keeps it visible. Existing state remains compatible with this version.

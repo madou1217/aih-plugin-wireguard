@@ -11,6 +11,7 @@ $HOME/.ai_home/plugin-state/network.wireguard/ with 0600 config files.
 import atexit
 import authorization_receipt
 import base64
+from configuration_validation import configuration_error
 import json
 import os
 import re
@@ -32,7 +33,7 @@ elif platform.system() == "Darwin":
     import darwin_ops
 
 PLUGIN_ID = "network.wireguard"
-PLUGIN_VERSION = "0.2.25"
+PLUGIN_VERSION = "0.2.27"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 DEFAULT_STATE = {"enabled": False, "config": {}, "updatedAt": 0}
@@ -377,7 +378,7 @@ def config_safe(config):
 
 
 def config_complete(config):
-    if not config_safe(config):
+    if not config_safe(config) or configuration_error(config):
         return False
     for key in BASE_REQUIRED_FIELDS:
         if not str(config.get(key) or "").strip():
@@ -449,6 +450,17 @@ def write_config(state):
     return path
 
 
+def configuration_view(state):
+    config = state.get("config") or {}
+    public = ('interfaceName', 'transport', 'sshHost', 'sshPort', 'sshUser', 'sshPeerUdp', 'sshRemoteCommand', 'localUdpPort', 'remoteUdpPort', 'address', 'dns', 'peerPublicKey', 'endpoint', 'allowedIPs', 'listenPort', 'persistentKeepalive')
+    return {
+        "values": {key: str(config[key]) for key in public if config.get(key)},
+        "configuredFields": sorted(key for key, value in config.items() if str(value).strip()),
+        "complete": config_complete(config),
+        "pendingApply": bool(state.get("pendingApply")),
+    }
+
+
 def status_view(state=None):
     state = state or load_state()
     config = state.get("config") or {}
@@ -517,6 +529,7 @@ def status_view(state=None):
                 message = "接口存在，尚无近期对端握手证据；请点击“授权验证对端握手”刷新（记录有效期 180 秒）"
 
     return {
+        "configuration": configuration_view(state),
         "installed": has_tools,
         "interface": {"name": real_name, "address": str(config.get("address") or "").split(",")[0].strip()} if running else None,
         "enabled": bool(state.get("enabled")) or running,
@@ -600,9 +613,15 @@ def configure(state, value):
     config = {key: val for key, val in config.items() if str(val).strip()}
     if not config_safe(config):
         return {"ok": False, "changed": False, "message": "配置字段禁止换行或 NUL 字符"}
+    error = configuration_error(config)
+    if error:
+        return {"ok": False, "changed": False, "message": error}
+    changed = config != (state.get("config") or {})
+    if changed:
+        state["pendingApply"] = True
     state["config"] = config
     save_state(state)
-    return {"ok": True, "changed": bool(config), "message": "配置已保存；点击应用配置并重启后生效" if config else "配置为空", "status": status_view(state)}
+    return {"ok": True, "changed": changed, "message": "配置已保存；点击应用配置并重启后生效" if config else "配置为空", "status": status_view(state)}
 
 
 def install(state):
@@ -691,6 +710,8 @@ def enable(state):
     if platform.system() == "Windows":
         result = windows_ops.tunnel("enable", interface_name(state), path, STATE_DIR)
         state["enabled"] = windows_ops.interface_up(interface_name(state))
+        if result.get("ok"):
+            state["pendingApply"] = False
         save_state(state)
         if not result["ok"]:
             stop_ssh_transport(interface_name(state))
@@ -724,6 +745,7 @@ def enable(state):
         state["enabled"] = False
         save_state(state)
         return {"ok": False, "changed": False, "message": "WireGuard 启动命令已结束，但接口未运行", "output": output, "status": status_view(state)}
+    state["pendingApply"] = False
     state["enabled"] = True
     save_state(state)
     return {"ok": True, "changed": True, "message": "WireGuard 已启用", "output": output, "status": status_view(state)}
