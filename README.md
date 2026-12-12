@@ -164,3 +164,14 @@ of GUID still stops the operation and retains the original recovery record. Othe
 are unchanged. The peer's AllowedIPs must already include the specific routed /32.
 AIH labels this path as a private address carried by WireGuard; it is not an
 independent physical LAN or extra bandwidth.
+
+## Interactive Windows authorization
+
+Windows administrator operations invoke ShellExecuteEx directly with the current
+foreground window as owner (falling back to the shell window). A bounded helper
+preserves the native Win32 launch error, including cancellation code 1223. The
+protected request script still has its SHA-256 verified before execution. On a
+wait timeout the request files remain available to a late approved operation; a
+status read can reconcile that exact request's receipt. A pending authorization
+or an existing tunnel interface never establishes connectivity. No system
+consent settings are modified and no approval is automated.

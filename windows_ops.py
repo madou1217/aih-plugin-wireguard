@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 import authorization_receipt
@@ -83,21 +84,17 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
         "if(!$?){exit 1}; exit 0"
     )
     encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
-    outer = (
-        "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath ($PSHOME+'\\powershell.exe') -Verb RunAs "
-        "-WorkingDirectory " + quote(Path.home()) + " "
-        "-WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded +
-        "' -PassThru; exit 0 } catch { "
-        "$native=$null; $cause=$_.Exception; while($null -ne $cause){"
-        "if($cause -is [ComponentModel.Win32Exception]){$native=$cause.NativeErrorCode;break}; "
-        "$cause=$cause.InnerException}; "
-        "@{ok=$false;authorizationError=$native;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
-        "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
-    )
     keep_result = False
     deadline = time.monotonic() + timeout
     try:
-        code, _, _ = powershell(outer, timeout)
+        environment = {key.upper(): value for key, value in os.environ.items()}
+        system_root = Path(environment.get("SYSTEMROOT", r"C:\Windows"))
+        launcher = subprocess.run([
+            sys.executable, "-B", str(Path(__file__).with_name("windows_elevation.py")),
+            str(system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "-NoProfile -NonInteractive -EncodedCommand " + encoded, str(result_path),
+        ], timeout=timeout, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        code = launcher.returncode
         # Start-Process -Wait also waits for descendant processes. The signed
         # operation's own receipt is the completion boundary, not that tree.
         while not result_path.is_file() and time.monotonic() < deadline:
@@ -127,8 +124,8 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
     finally:
         if not keep_result:
             result_path.unlink(missing_ok=True)
-        started_path.unlink(missing_ok=True)
-        script_path.unlink(missing_ok=True)
+            started_path.unlink(missing_ok=True)
+            script_path.unlink(missing_ok=True)
 
 
 def install(directory):
@@ -433,6 +430,9 @@ def routed_services(name, directory, enable, local_address=""):
             return {"ok": False, "changed": False, "message": "localAddress 必须是本机物理网卡的私有 IPv4 地址"}
     if not interface_up(name):
         return {"ok": False, "changed": False, "message": "WireGuard 隧道未运行，请先启用隧道"}
-    ok, message = elevated(private_routing_script(name, directory, enable, local_address), directory)
+    script = private_routing_script(name, directory, enable, local_address)
+    if enable:
+        script += "; " + diagnostics_script(name, directory)
+    ok, message = elevated(script, directory)
     return {"ok": ok, "changed": ok,
             "message": message or ("WireGuard 私网路由已启用；指定源地址所属网卡的回程已处理，原值已保存" if enable else "WireGuard 隧道及指定源地址网卡的私网收发已恢复原值")}
