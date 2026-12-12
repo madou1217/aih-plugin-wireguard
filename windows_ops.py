@@ -1,5 +1,6 @@
 """Windows WireGuard lifecycle, using signed official tools and explicit UAC."""
 import base64
+import hashlib
 import json
 import ipaddress
 import os
@@ -13,12 +14,16 @@ import authorization_receipt
 
 def powershell(script, timeout=120):
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    environment = {key.upper(): value for key, value in os.environ.items()}
+    system_root = Path(environment.get("SYSTEMROOT", r"C:\Windows"))
+    environment.setdefault("SYSTEMDRIVE", system_root.drive)
+    environment.setdefault("PROGRAMDATA", str(Path(system_root.anchor) / "ProgramData"))
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        [str(system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+         "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         cwd=str(Path.home()),
-        env={**os.environ, "SystemDrive": os.environ.get("SystemDrive") or Path(os.environ.get("SystemRoot", r"C:\Windows")).drive,
-             "ProgramData": os.environ.get("ProgramData") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")).anchor) + "ProgramData"},
+        env=environment,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     return result.returncode, result.stdout.strip(), result.stderr.strip()
@@ -57,20 +62,36 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
     receipt = authorization_receipt.begin(directory, operation)
     result_path = directory / ("admin-result-" + receipt["requestId"] + ".json")
     started_path = directory / ("admin-started-" + receipt["requestId"])
+    script_path = directory / ("admin-command-" + receipt["requestId"] + ".ps1")
     inner = (
         "$ErrorActionPreference='Stop'; try { 'started' | Set-Content -LiteralPath " + quote(started_path) + "; " + script +
         "; @{ok=$true} | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) +
         " } catch { @{ok=$false;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
         "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
     )
-    encoded = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
+    # ShellExecute/UAC has a smaller argument budget than CreateProcess. Keep
+    # the actual operation in the protected state directory, and verify its
+    # bytes before invoking it; no command body is placed in launch arguments.
+    script_bytes = inner.encode("utf-8-sig")
+    with script_path.open("xb") as stream:
+        stream.write(script_bytes)
+    bootstrap = (
+        "$ErrorActionPreference='Stop'; $path=" + quote(script_path) + "; "
+        "$hash=(Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash; "
+        "if($hash -ne '" + hashlib.sha256(script_bytes).hexdigest() + "'){throw 'Administrator operation changed'}; "
+        "& ([ScriptBlock]::Create([IO.File]::ReadAllText($path))); "
+        "if(!$?){exit 1}; exit 0"
+    )
+    encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
     outer = (
-        "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath powershell.exe -Verb RunAs "
+        "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath ($PSHOME+'\\powershell.exe') -Verb RunAs "
+        "-WorkingDirectory " + quote(Path.home()) + " "
         "-WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + encoded +
         "' -Wait -PassThru; exit $p.ExitCode } catch { "
-        "$native=$_.Exception.NativeErrorCode; if($null -eq $native -and $_.Exception.InnerException)"
-        "{$native=$_.Exception.InnerException.NativeErrorCode}; "
-        "@{ok=$false;authorizationError=$native} | ConvertTo-Json -Compress | "
+        "$native=$null; $cause=$_.Exception; while($null -ne $cause){"
+        "if($cause -is [ComponentModel.Win32Exception]){$native=$cause.NativeErrorCode;break}; "
+        "$cause=$cause.InnerException}; "
+        "@{ok=$false;authorizationError=$native;message=$_.Exception.Message} | ConvertTo-Json -Compress | "
         "Set-Content -Encoding UTF8 -LiteralPath " + quote(result_path) + "; exit 1 }"
     )
     try:
@@ -97,6 +118,7 @@ def elevated(script, directory, timeout=120, operation="administrator-command"):
     finally:
         result_path.unlink(missing_ok=True)
         started_path.unlink(missing_ok=True)
+        script_path.unlink(missing_ok=True)
 
 
 def install(directory):

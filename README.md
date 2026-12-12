@@ -47,6 +47,17 @@ request ID, operation, phase, timestamps, and exit code without administrator
 access. It remains readable while a lifecycle operation waits for authorization;
 reading a successful historical receipt does not verify the current handshake.
 
+## Windows administrator launch
+
+Administrator operations use the system PowerShell executable by absolute path.
+The protected state directory holds a request-specific UTF-8 script; a short UAC
+bootstrap checks its SHA-256 before execution. The operation body stays out of
+ShellExecute's limited argument space. Temporary scripts are removed when the
+request finishes. Environment names are normalized using Windows case-insensitive
+semantics. A launch failure retains the system error message and nested Win32
+error code, while cancellation, timeout, and command failure remain distinct.
+UAC approval is still required; this does not grant permanent elevation.
+
 ## Install
 
 Via WebUI: configure `proxyUrl` first if the Server process has no outbound
