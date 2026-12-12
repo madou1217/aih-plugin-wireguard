@@ -94,17 +94,34 @@ def tunnel(action, quick, path, directory):
         }))
         # Root copies are immutable to a user process and contain no shell hooks.
         command = "/bin/launchctl bootout system/" + shlex.quote(label) + " >/dev/null 2>&1 || true; "
-        command += "if [ -f " + shlex.quote(str(mapping)) + " ]; then " + environment
-        command += shlex.join([quick, "down", str(root_config if root_config.exists() else path)]) + " >/dev/null 2>&1 || true; fi; "
+        command += "if [ -f " + shlex.quote(str(mapping)) + " ]; then "
+        # The root-only configuration cannot be stat'ed by the plugin process.
+        # Select the teardown path inside the already-authorized command.
+        command += "if [ -f " + shlex.quote(str(root_config)) + " ]; then " + environment
+        command += shlex.join([quick, "down", str(root_config)]) + " >/dev/null 2>&1 || true; else " + environment
+        command += shlex.join([quick, "down", str(path)]) + " >/dev/null 2>&1 || true; fi; fi; "
         command += "/usr/bin/install -d -m 700 -o root -g wheel " + shlex.quote(str(root_dir)) + " && "
         command += shlex.join(["/usr/bin/install", "-m", "600", "-o", "root", "-g", "wheel", str(path), str(root_config)]) + " && "
         command += shlex.join(["/usr/bin/install", "-m", "644", "-o", "root", "-g", "wheel", str(staged), str(system_plist)]) + " && "
         command += shlex.join(["/bin/launchctl", "bootstrap", "system", str(system_plist)])
         command += "; code=$?; [ \"$code\" -eq 0 ] || exit \"$code\"; "
         command += "count=0; while [ ! -f " + shlex.quote(str(mapping)) + " ] && [ \"$count\" -lt 50 ]; do /bin/sleep 0.2; count=$((count + 1)); done; "
-        command += "/bin/chmod 644 " + shlex.quote(str(mapping))
+        command += "/bin/chmod 644 " + shlex.quote(str(mapping)) + " || exit $?; "
+        # Read public telemetry while this lifecycle command is already authorized.
+        # A running interface and a recent configured-peer handshake remain distinct.
+        fields = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        fields = {key.strip().lower(): value.strip() for key, value in fields.items()}
+        command += "interface=$(/bin/cat " + shlex.quote(str(mapping)) + "); "
+        command += "case \"$interface\" in utun*[!0-9]*|utun) exit 1;; utun[0-9]*) ;; *) exit 1;; esac; "
+        command += diagnostics_command('"$interface"', fields.get("publickey", ""), 12)
         try:
-            return authorized(command, directory)
+            code, output, error = authorized(command, directory)
+            if code == 0:
+                try:
+                    record_diagnostics(output, directory)
+                except DiagnosticsError as exc:
+                    return 1, output, str(exc)
+            return code, output, error
         finally:
             staged.unlink(missing_ok=True)
     command = "/bin/launchctl bootout system/" + shlex.quote(label) + " >/dev/null 2>&1 || true; "
@@ -121,32 +138,62 @@ class DiagnosticsError(RuntimeError):
     """An authorization/read failure is different from a missing handshake."""
 
 
+def diagnostics_command(interface_expression, peer_key="", wait_seconds=0):
+    # interface_expression is either shlex.quote(name) or the validated mapping above.
+    query = "/opt/homebrew/bin/wg show " + interface_expression
+    command = ""
+    if peer_key and wait_seconds:
+        command += "deadline=$(($(/bin/date +%s) + " + str(wait_seconds) + ")); "
+        command += "while :; do handshakes=$(" + query + " latest-handshakes) || exit $?; "
+        command += "now=$(/bin/date +%s); "
+        command += "if /usr/bin/printf '%s\\n' \"$handshakes\" | /usr/bin/awk -v peer=" + shlex.quote(peer_key)
+        command += " -v now=\"$now\" " + shlex.quote(
+            '$1 == peer && $2 > 0 && $2 <= now && now - $2 <= 180 {ok=1} END {exit !ok}')
+        command += "; then break; fi; [ \"$now\" -ge \"$deadline\" ] && break; /bin/sleep 0.25; done; "
+    command += "printf 'AIH_INTERFACE:%s\\n' " + interface_expression + "; "
+    command += "printf 'AIH_DIAGNOSTICS_AT:%s\\n' \"$(/bin/date +%s)\"; "
+    return command + "; ".join(
+        "printf '%s\\n' " + shlex.quote("AIH_FIELD:" + field) + "; " +
+        query + " " + shlex.quote(field) + " || exit $?"
+        for field in DIAGNOSTIC_FIELDS
+    )
+
+
+def record_diagnostics(output, directory):
+    fields = {}
+    key, interface = "", ""
+    observed = 0
+    for line in output.splitlines():
+        if line.startswith("AIH_INTERFACE:"):
+            interface = line[len("AIH_INTERFACE:"):]
+        elif line.startswith("AIH_DIAGNOSTICS_AT:"):
+            try:
+                observed = int(line[len("AIH_DIAGNOSTICS_AT:"):])
+            except ValueError:
+                observed = 0
+        elif line.startswith("AIH_FIELD:"):
+            key = line[len("AIH_FIELD:"):]
+            fields[key] = ""
+        elif key in DIAGNOSTIC_FIELDS:
+            fields[key] += line + "\n"
+    if (set(fields) != set(DIAGNOSTIC_FIELDS) or not interface.startswith("utun")
+            or not interface[4:].isdigit() or not 0 <= time.time() - observed <= 180):
+        raise DiagnosticsError("macOS 握手诊断返回不完整或已过期，未更新记录")
+    try:
+        receipt = directory / "diagnostics.json"
+        receipt.write_text(json.dumps({"at": observed, "interface": interface, "fields": fields}))
+        os.chmod(receipt, 0o600)
+    except OSError:
+        raise DiagnosticsError("macOS 无法保存公开握手信息；请检查插件状态目录权限") from None
+
+
 def diagnostics(name, directory, authorize=False):
     receipt = directory / "diagnostics.json"
     if authorize:
-        command = "; ".join(
-            "printf '%s\\n' " + shlex.quote("AIH_FIELD:" + field) + "; " +
-            shlex.join(["/opt/homebrew/bin/wg", "show", name, field]) + " || exit $?"
-            for field in DIAGNOSTIC_FIELDS
-        )
-        code, output, error = authorized(command, directory, operation="verify-handshake")
+        code, output, error = authorized(diagnostics_command(shlex.quote(name)), directory, operation="verify-handshake")
         if code:
             raise DiagnosticsError(authorization_receipt.failure(directory, "macOS"))
-        fields = {}
-        key = ""
-        for line in output.splitlines():
-            if line.startswith("AIH_FIELD:"):
-                key = line[len("AIH_FIELD:"):]
-                fields[key] = ""
-            elif key in DIAGNOSTIC_FIELDS:
-                fields[key] += line + "\n"
-        if set(fields) != set(DIAGNOSTIC_FIELDS):
-            raise DiagnosticsError("macOS 握手诊断返回不完整，未更新记录；请重新验证")
-        try:
-            receipt.write_text(json.dumps({"at": time.time(), "interface": name, "fields": fields}))
-            os.chmod(receipt, 0o600)
-        except OSError:
-            raise DiagnosticsError("macOS 无法保存公开握手信息；请检查插件状态目录权限") from None
+        record_diagnostics(output, directory)
     try:
         data = json.loads(receipt.read_text())
         if data.get("interface") == name and 0 <= time.time() - data["at"] <= 180:

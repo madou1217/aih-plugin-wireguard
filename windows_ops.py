@@ -174,9 +174,22 @@ class DiagnosticsError(RuntimeError):
     """An authorization/read failure is different from a missing handshake."""
 
 
-def diagnostics_script(name, directory):
+def diagnostics_script(name, directory, peer_key="", wait_seconds=0):
     receipt = directory / "diagnostics.json"
-    script = "$fields=@{}; "
+    script = ""
+    if peer_key and wait_seconds:
+        script += (
+            "$handshakeDeadline=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+" + str(wait_seconds) + "; "
+            "do {$recent=$false; $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); "
+            "$handshakes=& " + quote(executable("wg.exe")) + " show " + quote(name) + " latest-handshakes; "
+            "if($LASTEXITCODE -ne 0){throw 'WireGuard public telemetry query failed'}; "
+            r"foreach($line in $handshakes){$parts=$line -split '\s+'; "
+            "if($parts.Count -eq 2 -and $parts[0] -eq " + quote(peer_key) + ") {"
+            "$stamp=0L; if([long]::TryParse($parts[1],[ref]$stamp) -and "
+            "$stamp -gt 0 -and $stamp -le $now -and ($now-$stamp) -le 180){$recent=$true}}}; "
+            "if($recent -or $now -ge $handshakeDeadline){break}; Start-Sleep -Milliseconds 250} while($true); "
+        )
+    script += "$fields=@{}; "
     for field in DIAGNOSTIC_FIELDS:
         script += (
             "$value=& " + quote(executable("wg.exe")) + " show " + quote(name) + " " + field + "; "
@@ -315,7 +328,7 @@ def tunnel(action, name, path, directory):
             "-NextHop $owned.NextHop -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; Remove-Item -LiteralPath " + route_path + "}"
         )
     if action == "enable":
-        script += "; if((Test-Path -LiteralPath " + quote(directory / "private-routing-before.json") + ") -or (Test-Path -LiteralPath " + quote(directory / "private-routing-source-before.json") + ")){" + private_routing_script(name, directory, True) + "}; " + diagnostics_script(name, directory)
+        script += "; if((Test-Path -LiteralPath " + quote(directory / "private-routing-before.json") + ") -or (Test-Path -LiteralPath " + quote(directory / "private-routing-source-before.json") + ")){" + private_routing_script(name, directory, True) + "}; " + diagnostics_script(name, directory, fields.get("publickey", ""), 12)
     elif was_running and any((directory / p).exists() for p in ("private-routing-before.json", "private-routing-source-before.json")):
         script = private_routing_script(name, directory, False) + "; " + script
     ok, message = elevated(script, directory)

@@ -33,7 +33,11 @@ Windows and macOS require administrator access to read peer telemetry. Use
 `verify-handshake` to request the system authorization dialog. Public records
 expire after 180 seconds; an expired record reports missing evidence even when
 the tunnel still carries data. Status polling never opens an authorization
-dialog. A failed or timed-out authorization reports a diagnostic error and
+dialog. Startup and restart collect the same public telemetry inside their
+already-authorized lifecycle command and wait up to 12 seconds for the configured
+peer to complete a recent handshake. This does not imply that interface startup
+proves peer reachability; missing handshakes still report `unknown`.
+A failed or timed-out authorization reports a diagnostic error and
 must not be reported as a failed peer handshake or reuse a previous operation's
 output.
 
