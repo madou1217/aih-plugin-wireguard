@@ -308,9 +308,65 @@ def tunnel(action, name, path, directory):
             "-NextHop $owned.NextHop -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; Remove-Item -LiteralPath " + route_path + "}"
         )
     if action == "enable":
-        script += "; " + diagnostics_script(name, directory)
+        script += "; if(Test-Path -LiteralPath " + quote(directory / "private-routing-before.json") + "){" + private_routing_script(name, directory, True) + "}; " + diagnostics_script(name, directory)
+    elif was_running and (directory / "private-routing-before.json").exists():
+        script = private_routing_script(name, directory, False) + "; " + script
     ok, message = elevated(script, directory)
     running = interface_up(name)
     if ok and ((action == "enable" and not running) or (action == "disable" and running)):
         ok, message = False, "WireGuard 服务实际状态与请求不一致，请检查隧道启动日志"
     return {"ok": ok, "changed": was_running != running, "message": message or ("WireGuard 服务已运行；对端握手仍需验证" if action == "enable" else "WireGuard 已停用")}
+
+
+def private_routing_script(name, directory, enable):
+    """Scope routed IPv4 reception to a verified WireGuard adapter identity."""
+    previous = quote(directory / "private-routing-before.json")
+    script = (
+        "$interface=@(Get-NetIPInterface -InterfaceAlias " + quote(name) +
+        " -AddressFamily IPv4 -ErrorAction Stop); "
+        "if($interface.Count -ne 1){throw 'Expected one WireGuard IPv4 interface'}; "
+        "$interface=$interface[0]; "
+        "$adapter=Get-NetAdapter -InterfaceIndex $interface.InterfaceIndex -IncludeHidden -ErrorAction Stop; "
+        "$before=$null; if(Test-Path -LiteralPath " + previous + "){"
+        "$before=Get-Content -LiteralPath " + previous + " -Raw | ConvertFrom-Json; "
+        "if($before.interfaceAlias -ne $interface.InterfaceAlias -or "
+        "$before.interfaceIndex -ne $interface.InterfaceIndex -or "
+        "$before.interfaceGuid -ne [string]$adapter.InterfaceGuid -or "
+        "$before.weakHostSend -notin @('Enabled','Disabled') -or "
+        "$before.weakHostReceive -notin @('Enabled','Disabled'))"
+        "{throw 'WireGuard interface changed or routing record invalid; retain original record'}}; "
+    )
+    if enable:
+        script += (
+            "if($null -eq $before){"
+            "@{interfaceAlias=$interface.InterfaceAlias;interfaceIndex=$interface.InterfaceIndex;"
+            "interfaceGuid=[string]$adapter.InterfaceGuid;"
+            "weakHostSend=[string]$interface.WeakHostSend;weakHostReceive=[string]$interface.WeakHostReceive} | "
+            "ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath " + previous + "}; "
+            "Set-NetIPInterface -InterfaceIndex $interface.InterfaceIndex -AddressFamily IPv4 "
+            "-WeakHostSend Enabled -WeakHostReceive Enabled -ErrorAction Stop; "
+            "$verified=Get-NetIPInterface -InterfaceIndex $interface.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop; "
+            "if($verified.WeakHostSend -ne 'Enabled' -or $verified.WeakHostReceive -ne 'Enabled')"
+            "{throw 'WireGuard private routing verification failed'}"
+        )
+    else:
+        script += (
+            "if($null -ne $before){"
+            "Set-NetIPInterface -InterfaceIndex $interface.InterfaceIndex -AddressFamily IPv4 "
+            "-WeakHostSend $before.weakHostSend -WeakHostReceive $before.weakHostReceive -ErrorAction Stop; "
+            "$verified=Get-NetIPInterface -InterfaceIndex $interface.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop; "
+            "if([string]$verified.WeakHostSend -ne $before.weakHostSend -or "
+            "[string]$verified.WeakHostReceive -ne $before.weakHostReceive)"
+            "{throw 'WireGuard private routing restore verification failed'}; "
+            "Remove-Item -LiteralPath " + previous + " -ErrorAction Stop}"
+        )
+    return script
+
+
+def routed_services(name, directory, enable):
+    """Apply or restore only this tunnel's routed private-address setting."""
+    if not interface_up(name):
+        return {"ok": False, "changed": False, "message": "WireGuard 隧道未运行，请先启用隧道"}
+    ok, message = elevated(private_routing_script(name, directory, enable), directory)
+    return {"ok": ok, "changed": ok,
+            "message": message or ("WireGuard IPv4 私网路由收发已启用；仅当前隧道，原值已保存" if enable else "WireGuard IPv4 私网路由收发已恢复原值")}

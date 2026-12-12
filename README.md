@@ -133,3 +133,19 @@ must point its WireGuard `Endpoint` at `127.0.0.1:<remoteUdpPort>`.
 - SSH requires a pre-verified known_hosts entry and a loopback remote UDP target.
 - Installation does not enable a tunnel or change routes. Existing configuration is retained.
 - No Electron, WebView, CDP, or traffic interception.
+
+
+## Routed private addresses on Windows
+
+`enable-private-routing` uses the normal UAC flow to enable WeakHostSend and
+WeakHostReceive on this WireGuard interface for IPv4. This is needed only when
+an authenticated peer routes this host's physical private IP through the tunnel.
+The previous values, adapter GUID and interface index are saved in the protected
+plugin state directory. Restart reapplies the opt-in setting to that same adapter.
+`restore-private-routing` verifies restoration before deleting the original record;
+disabling the tunnel restores the values before removing its service. A mismatched
+adapter identity stops the operation and retains the recovery record.
+Other network interfaces, firewall rules, authentication, and encryption are
+unchanged. The peer's AllowedIPs must already include the specific routed /32.
+AIH labels this path as a private address carried by WireGuard; it is not an
+independent physical LAN or extra bandwidth.
